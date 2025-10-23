@@ -1,3 +1,7 @@
+from solver.timetable_solver import TimetableSolver
+from PyQt6.QtWidgets import QProgressDialog
+
+
 def generate_timetable(self):
     """Lance le solver avec les données actuelles"""
     # 1. Récupérer toutes les données de la BD
@@ -20,3 +24,23 @@ def generate_timetable(self):
     
     # 5. Afficher rapport (conflits, statistiques)
     self.show_generation_report(assignments)
+
+# utils/importers.py
+
+class NtemoImporter:
+    """
+    Import spécifique pour le format du Collège Ntemo
+    Extrait les données du PDF HORAIRE GENERAL 2025-2026
+    """
+    
+    def import_from_pdf(self, pdf_path: str) -> Dict:
+        """
+        Parse le PDF et extrait:
+        - Liste des enseignants (noms + codes)
+        - Liste des classes
+        - Liste des cours avec affectations
+        - Créneaux horaires
+        """
+        # Utilisation de pdfplumber ou PyPDF2
+        # Pattern matching pour extraire les codes (ex: "ALG 10" = Algèbre avec prof 10)
+        pass
