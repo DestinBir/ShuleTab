@@ -1,5 +1,6 @@
 from solver.timetable_solver import TimetableSolver
 from PyQt6.QtWidgets import QProgressDialog
+from typing import List, Dict
 
 
 def generate_timetable(self):
@@ -25,8 +26,6 @@ def generate_timetable(self):
     # 5. Afficher rapport (conflits, statistiques)
     self.show_generation_report(assignments)
 
-# utils/importers.py
-
 class NtemoImporter:
     """
     Import spécifique pour le format du Collège Ntemo
@@ -43,4 +42,21 @@ class NtemoImporter:
         """
         # Utilisation de pdfplumber ou PyPDF2
         # Pattern matching pour extraire les codes (ex: "ALG 10" = Algèbre avec prof 10)
+        pass
+
+class TimetableExporter:
+    def export_to_pdf(self, assignments: List[Assignment], output_path: str):
+        """Export PDF avec ReportLab - format imprimable"""
+        pass
+    
+    def export_to_excel(self, assignments: List[Assignment], output_path: str):
+        """Export Excel avec openpyxl - grille éditable"""
+        pass
+    
+    def export_to_csv(self, assignments: List[Assignment], output_path: str):
+        """Export CSV - import dans autres systèmes"""
+        pass
+    
+    def export_to_icalendar(self, assignments: List[Assignment], output_path: str):
+        """Export iCal - synchronisation avec calendriers"""
         pass
