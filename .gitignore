@@ -1,0 +1,72 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+env/
+venv/
+.venv/
+ENV/
+env.bak/
+venv.bak/
+pip-wheel-metadata/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# PyInstaller
+*.spec
+
+# Testing / coverage
+.coverage
+.coverage.*
+coverage
+coverage.xml
+htmlcov/
+.pytest_cache/
+
+# IDEs and editors
+.idea/
+.vscode/
+
+# Node / frontend
+node_modules/
+
+# Environment files
+.env
+.env.*
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs, databases, caches
+*.log
+*.sqlite3
+.cache/
+cache/
+
+# Type checkers / linters
+.mypy_cache/
+.pylint.d/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Translations / compiled assets
+*.mo
+*.pot
+
+# Editor and OS specific files
+.idea/
+.vscode/
+.git
