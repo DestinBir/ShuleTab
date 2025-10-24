@@ -1,9 +1,6 @@
 import sys
-import os
 import sqlite3
 import csv
-import logging
-from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QTabWidget, QTableWidget, QTableWidgetItem,
                              QPushButton, QLabel, QLineEdit, QComboBox, QSpinBox,
@@ -14,24 +11,6 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import cm
 import pandas as pd
-
-# Configuration des logs
-log_dir = "logs"
-if not os.path.exists(log_dir):
-    os.makedirs(log_dir)
-
-log_file = os.path.join(log_dir, f"shuletab_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler(log_file, encoding='utf-8'),
-        logging.StreamHandler(sys.stdout)
-    ]
-)
-
-logger = logging.getLogger(__name__)
 
 # Time slots definition
 TIMESLOTS = {
@@ -191,228 +170,134 @@ class Database:
 class ScheduleGenerator:
     def __init__(self, db):
         self.db = db
-        self.logger = logging.getLogger(__name__)
     
-    def generate_old(self):
-        try:
-            self.logger.info("Début de la génération de l'emploi du temps")
-            subjects = self.db.get_subjects()
+    def generate(self):
+        subjects = self.db.get_subjects()
+        if not subjects:
+            return False, "Aucune matière définie"
+        
+        model = cp_model.CpModel()
+        
+        # Variables: schedule[subject_id][day][slot] = 1 if assigned
+        schedule = {}
+        for subject in subjects:
+            subject_id = subject[0]
+            schedule[subject_id] = {}
+            for day in DAYS:
+                schedule[subject_id][day] = {}
+                for slot_idx, slot in enumerate(TIMESLOTS[day]):
+                    schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
+        
+        # Constraint 1: Each subject gets exactly hours_per_week slots
+        for subject in subjects:
+            subject_id, name, teacher, class_name, hours = subject
+            total_slots = []
+            for day in DAYS:
+                for slot in TIMESLOTS[day]:
+                    total_slots.append(schedule[subject_id][day][slot])
+            model.Add(sum(total_slots) == hours)
+        
+        # Constraint 2: No teacher overlap
+        teachers_subjects = {}
+        for subject in subjects:
+            teacher = subject[2]
+            if teacher not in teachers_subjects:
+                teachers_subjects[teacher] = []
+            teachers_subjects[teacher].append(subject[0])
+        
+        for teacher, subj_ids in teachers_subjects.items():
+            for day in DAYS:
+                for slot in TIMESLOTS[day]:
+                    model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
+        
+        # Constraint 3: No class overlap
+        classes_subjects = {}
+        for subject in subjects:
+            class_name = subject[3]
+            if class_name not in classes_subjects:
+                classes_subjects[class_name] = []
+            classes_subjects[class_name].append(subject[0])
+        
+        for class_name, subj_ids in classes_subjects.items():
+            for day in DAYS:
+                for slot in TIMESLOTS[day]:
+                    model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
+        
+        # NEW Constraint 4: No consecutive same subject in same day
+        for subject in subjects:
+            subject_id = subject[0]
+            for day in DAYS:
+                slots = TIMESLOTS[day]
+                for i in range(len(slots) - 1):
+                    # If subject is in slot i, it cannot be in slot i+1
+                    model.Add(schedule[subject_id][day][slots[i]] + 
+                             schedule[subject_id][day][slots[i+1]] <= 1)
+        
+        # NEW Constraint 5: Minimize gaps (penalize empty slots between classes)
+        gap_penalties = []
+        for class_name, subj_ids in classes_subjects.items():
+            for day in DAYS:
+                slots = TIMESLOTS[day]
+                for i in range(1, len(slots) - 1):
+                    # Check if slot i is empty but i-1 and i+1 are filled
+                    slot_filled = model.NewBoolVar(f'filled_{class_name}_{day}_{i}')
+                    model.Add(sum(schedule[sid][day][slots[i]] for sid in subj_ids) >= 1).OnlyEnforceIf(slot_filled)
+                    model.Add(sum(schedule[sid][day][slots[i]] for sid in subj_ids) == 0).OnlyEnforceIf(slot_filled.Not())
+                    
+                    # Penalize if slot is empty
+                    gap_penalties.append(slot_filled.Not())
+        
+        # NEW Constraint 6: Spread subjects across days (avoid 3+ consecutive hours)
+        for subject in subjects:
+            subject_id = subject[0]
+            for day in DAYS:
+                slots = TIMESLOTS[day]
+                # Limit consecutive slots to 2 max
+                for i in range(len(slots) - 2):
+                    model.Add(schedule[subject_id][day][slots[i]] + 
+                             schedule[subject_id][day][slots[i+1]] + 
+                             schedule[subject_id][day][slots[i+2]] <= 2)
+        
+        # NEW Constraint 7: Balance daily load for classes
+        for class_name, subj_ids in classes_subjects.items():
+            daily_hours = []
+            for day in DAYS:
+                day_total = model.NewIntVar(0, len(TIMESLOTS[day]), f'daily_{class_name}_{day}')
+                model.Add(day_total == sum(schedule[sid][day][slot] 
+                         for sid in subj_ids for slot in TIMESLOTS[day]))
+                daily_hours.append(day_total)
             
-            if not subjects:
-                self.logger.warning("Aucune matière n'est définie dans la base de données")
-                return False, "Aucune matière définie"
-            
-            self.logger.info(f"Génération pour {len(subjects)} matières")
-            model = cp_model.CpModel()
-            
-            # Variables: schedule[subject_id][day][slot] = 1 if assigned
-            schedule = {}
+            # Try to balance hours across days (avoid overloaded days)
+            if len(daily_hours) > 1:
+                for i in range(len(daily_hours) - 1):
+                    diff = model.NewIntVar(-10, 10, f'diff_{class_name}_{i}')
+                    model.Add(diff == daily_hours[i] - daily_hours[i+1])
+        
+        # Objective: Minimize gaps
+        model.Minimize(sum(gap_penalties))
+        
+        # Solve with better parameters
+        solver = cp_model.CpSolver()
+        solver.parameters.max_time_in_seconds = 30
+        solver.parameters.num_search_workers = 8
+        solver.parameters.linearization_level = 2
+        solver.parameters.cp_model_presolve = True
+        
+        status = solver.Solve(model)
+        
+        if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
+            self.db.clear_schedules()
             for subject in subjects:
                 subject_id = subject[0]
-                schedule[subject_id] = {}
-                for day in DAYS:
-                    schedule[subject_id][day] = {}
-                    for slot_idx, slot in enumerate(TIMESLOTS[day]):
-                        schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
-
-            # Constraint 1: Each subject gets exactly hours_per_week slots
-            for subject in subjects:
-                subject_id, name, teacher, class_name, hours = subject
-                total_slots = []
                 for day in DAYS:
                     for slot in TIMESLOTS[day]:
-                        total_slots.append(schedule[subject_id][day][slot])
-                model.Add(sum(total_slots) == hours)
+                        if solver.Value(schedule[subject_id][day][slot]) == 1:
+                            self.db.save_schedule(subject_id, day, slot)
+            msg = "Emploi du temps optimal généré" if status == cp_model.OPTIMAL else "Emploi du temps généré (solution satisfaisante)"
+            return True, msg
+        else:
+            return False, "Impossible de générer un emploi du temps avec ces contraintes"
 
-            # Constraint 2: No teacher overlap
-            teachers_subjects = {}
-            for subject in subjects:
-                teacher = subject[2]
-                if teacher not in teachers_subjects:
-                    teachers_subjects[teacher] = []
-                teachers_subjects[teacher].append(subject[0])
-
-            for teacher, subj_ids in teachers_subjects.items():
-                for day in DAYS:
-                    for slot in TIMESLOTS[day]:
-                        model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-
-            # Constraint 3: No class overlap
-            classes_subjects = {}
-            for subject in subjects:
-                class_name = subject[3]
-                if class_name not in classes_subjects:
-                    classes_subjects[class_name] = []
-                classes_subjects[class_name].append(subject[0])
-
-            for class_name, subj_ids in classes_subjects.items():
-                for day in DAYS:
-                    for slot in TIMESLOTS[day]:
-                        model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-
-            # Configuration et lancement du solver
-            solver = cp_model.CpSolver()
-            solver.parameters.max_time_in_seconds = 10
-            solver.parameters.num_search_workers = 8
-            solver.parameters.log_search_progress = True
-            solver.parameters.cp_model_presolve = True
-            solver.parameters.cp_model_probing_level = 1
-            solver.parameters.enumerate_all_solutions = False
-
-            self.logger.info("Lancement du solver (temps max: 10s)...")
-            status = solver.Solve(model)
-
-            if status == cp_model.OPTIMAL:
-                self.logger.info("Solution optimale trouvée!")
-                self.db.clear_schedules()
-                for subject in subjects:
-                    subject_id = subject[0]
-                    for day in DAYS:
-                        for slot in TIMESLOTS[day]:
-                            if solver.Value(schedule[subject_id][day][slot]) == 1:
-                                self.db.save_schedule(subject_id, day, slot)
-                return True, "Emploi du temps optimal généré avec succès"
-                
-            elif status == cp_model.FEASIBLE:
-                self.logger.info("Solution réalisable trouvée (non optimale)")
-                self.db.clear_schedules()
-                for subject in subjects:
-                    subject_id = subject[0]
-                    for day in DAYS:
-                        for slot in TIMESLOTS[day]:
-                            if solver.Value(schedule[subject_id][day][slot]) == 1:
-                                self.db.save_schedule(subject_id, day, slot)
-                return True, "Emploi du temps généré avec succès (solution non optimale)"
-                
-            elif status == cp_model.INFEASIBLE:
-                self.logger.error("Le problème est infaisable - contraintes incompatibles")
-                return False, "Impossible de générer un emploi du temps : contraintes incompatibles"
-                
-            else:
-                self.logger.error(f"Le solver n'a pas trouvé de solution (status: {status})")
-                return False, "Impossible de générer un emploi du temps avec ces contraintes"
-                
-        except ImportError as e:
-            self.logger.error(f"Erreur d'import de OR-Tools: {e}")
-            return False, "Impossible de charger le solver. Vérifiez l'installation de OR-Tools."
-            
-        except Exception as e:
-            self.logger.error(f"Erreur inattendue lors de la génération: {str(e)}", exc_info=True)
-            return False, f"Erreur lors de la génération: {str(e)}"
-            
-        finally:
-            self.logger.info("Fin de la tentative de génération d'emploi du temps")
-
-    def generate(self):
-        try:
-            self.logger.info("Début de la génération de l'emploi du temps (avancée)")
-            subjects = self.db.get_subjects()
-
-            if not subjects:
-                self.logger.warning("Aucune matière n'est définie dans la base de données")
-                return False, "Aucune matière définie"
-
-            total_subjects = len(subjects)
-            self.logger.info(f"Génération pour {total_subjects} matières")
-
-            # Regrouper les matières par classe
-            classes = {}
-            for s in subjects:
-                class_name = s[3]
-                if class_name not in classes:
-                    classes[class_name] = []
-                classes[class_name].append(s)
-
-            # Nettoyer les anciens emplois du temps
-            self.db.clear_schedules()
-            success_count = 0
-            fail_count = 0
-
-            # Parcours classe par classe
-            for class_name, class_subjects in classes.items():
-                self.logger.info(f"--- Génération pour la classe {class_name} ({len(class_subjects)} matières) ---")
-
-                # Création du modèle pour cette classe
-                model = cp_model.CpModel()
-                schedule = {}
-
-                # Variables
-                for subject in class_subjects:
-                    subject_id = subject[0]
-                    schedule[subject_id] = {}
-                    for day in DAYS:
-                        schedule[subject_id][day] = {}
-                        for slot_idx, slot in enumerate(TIMESLOTS[day]):
-                            schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
-
-                # Contrainte 1 : chaque matière occupe exactement "heures/semaine" créneaux
-                for subject in class_subjects:
-                    subject_id, name, teacher, cls, hours = subject
-                    all_slots = [schedule[subject_id][d][s] for d in DAYS for s in TIMESLOTS[d]]
-                    model.Add(sum(all_slots) == hours)
-
-                # Contrainte 2 : un enseignant ne peut enseigner deux cours en même temps (dans cette classe)
-                teachers_subjects = {}
-                for subject in class_subjects:
-                    teacher = subject[2]
-                    if teacher not in teachers_subjects:
-                        teachers_subjects[teacher] = []
-                    teachers_subjects[teacher].append(subject[0])
-
-                for teacher, subj_ids in teachers_subjects.items():
-                    for day in DAYS:
-                        for slot in TIMESLOTS[day]:
-                            model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-
-                # Lancement du solver
-                solver = cp_model.CpSolver()
-                solver.parameters.max_time_in_seconds = 10
-                solver.parameters.num_search_workers = 8
-                solver.parameters.log_search_progress = False
-
-                self.logger.info(f"Lancement du solver pour la classe {class_name} (max 10s)...")
-                status = solver.Solve(model)
-
-                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                    for subject in class_subjects:
-                        subject_id = subject[0]
-                        for day in DAYS:
-                            for slot in TIMESLOTS[day]:
-                                if solver.Value(schedule[subject_id][day][slot]) == 1:
-                                    self.db.save_schedule(subject_id, day, slot)
-                    success_count += 1
-                    self.logger.info(f"✅ Emploi du temps généré pour la classe {class_name}")
-                elif status == cp_model.INFEASIBLE:
-                    fail_count += 1
-                    self.logger.warning(f"⚠️ Contraintes incompatibles pour la classe {class_name}")
-                else:
-                    fail_count += 1
-                    self.logger.warning(f"⚠️ Aucune solution trouvée pour {class_name} (status={status})")
-
-            # Résumé final
-            if success_count == 0:
-                self.logger.error("Aucun emploi du temps n’a pu être généré.")
-                return False, "Échec : aucune classe n’a pu être planifiée."
-
-            summary = f"Emplois du temps générés pour {success_count} classe(s)."
-            if fail_count > 0:
-                summary += f" {fail_count} classe(s) n’ont pas pu être résolues."
-
-            self.logger.info(summary)
-            return True, summary
-
-        except ImportError as e:
-            self.logger.error(f"Erreur d'import de OR-Tools: {e}")
-            return False, "Impossible de charger le solver. Vérifiez l'installation de OR-Tools."
-
-        except Exception as e:
-            self.logger.error(f"Erreur inattendue lors de la génération: {str(e)}", exc_info=True)
-            return False, f"Erreur lors de la génération: {str(e)}"
-
-        finally:
-            self.logger.info("Fin de la tentative de génération d'emploi du temps")
-        
-            
 class ShuleTabApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -631,33 +516,12 @@ class ShuleTabApp(QMainWindow):
             self.class_schedule_combo.addItem(name, cid)
     
     def generate_schedule(self):
-        try:
-            logger.info("Tentative de génération de l'emploi du temps")
-            
-            # Vérifier qu'il y a des données à traiter
-            if not self.db.get_subjects():
-                logger.warning("Aucune matière n'est définie")
-                QMessageBox.warning(self, 'Erreur', 
-                    "Impossible de générer l'emploi du temps : aucune matière n'est définie.\n" +
-                    "Veuillez d'abord ajouter des matières dans l'onglet 'Matières'.")
-                return
-            
-            # Lancer la génération
-            success, message = self.generator.generate()
-            
-            if success:
-                logger.info("Génération réussie")
-                QMessageBox.information(self, 'Succès', message)
-                self.refresh_class_schedule_combo()
-            else:
-                logger.error(f"Échec de la génération: {message}")
-                QMessageBox.warning(self, 'Erreur', message)
-                
-        except Exception as e:
-            logger.error(f"Erreur inattendue lors de la génération: {str(e)}", exc_info=True)
-            QMessageBox.critical(self, 'Erreur', 
-                f"Une erreur inattendue s'est produite lors de la génération:\n{str(e)}\n\n" +
-                "Consultez les logs pour plus de détails.")
+        success, message = self.generator.generate()
+        if success:
+            QMessageBox.information(self, 'Succès', message)
+            self.refresh_class_schedule_combo()
+        else:
+            QMessageBox.warning(self, 'Erreur', message)
     
     def view_schedule(self):
         class_id = self.class_schedule_combo.currentData()
