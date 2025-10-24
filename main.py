@@ -1,6 +1,9 @@
 import sys
+import os
 import sqlite3
 import csv
+import logging
+from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QTabWidget, QTableWidget, QTableWidgetItem,
                              QPushButton, QLabel, QLineEdit, QComboBox, QSpinBox,
@@ -11,6 +14,24 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import cm
 import pandas as pd
+
+# Configuration des logs
+log_dir = "logs"
+if not os.path.exists(log_dir):
+    os.makedirs(log_dir)
+
+log_file = os.path.join(log_dir, f"shuletab_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler(log_file, encoding='utf-8'),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+
+logger = logging.getLogger(__name__)
 
 # Time slots definition
 TIMESLOTS = {
@@ -170,15 +191,20 @@ class Database:
 class ScheduleGenerator:
     def __init__(self, db):
         self.db = db
+        self.logger = logging.getLogger(__name__)
     
     def generate(self):
-        subjects = self.db.get_subjects()
-        if not subjects:
-            return False, "Aucune matière définie"
-        
-        model = cp_model.CpModel()
-        
         try:
+            self.logger.info("Début de la génération de l'emploi du temps")
+            subjects = self.db.get_subjects()
+            
+            if not subjects:
+                self.logger.warning("Aucune matière n'est définie dans la base de données")
+                return False, "Aucune matière définie"
+            
+            self.logger.info(f"Génération pour {len(subjects)} matières")
+            model = cp_model.CpModel()
+            
             # Variables: schedule[subject_id][day][slot] = 1 if assigned
             schedule = {}
             for subject in subjects:
@@ -224,11 +250,15 @@ class ScheduleGenerator:
                     for slot in TIMESLOTS[day]:
                         model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
 
-            # Solve
+            # Configuration et lancement du solver
             solver = cp_model.CpSolver()
+            #solver.parameters.max_time_in_seconds = 300  # 5 minutes max
+            
+            self.logger.info("Lancement du solver...")
             status = solver.Solve(model)
-
-            if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
+            
+            if status == cp_model.OPTIMAL:
+                self.logger.info("Solution optimale trouvée!")
                 self.db.clear_schedules()
                 for subject in subjects:
                     subject_id = subject[0]
@@ -236,15 +266,39 @@ class ScheduleGenerator:
                         for slot in TIMESLOTS[day]:
                             if solver.Value(schedule[subject_id][day][slot]) == 1:
                                 self.db.save_schedule(subject_id, day, slot)
-                return True, "Emploi du temps généré avec succès"
+                return True, "Emploi du temps optimal généré avec succès"
+                
+            elif status == cp_model.FEASIBLE:
+                self.logger.info("Solution réalisable trouvée (non optimale)")
+                self.db.clear_schedules()
+                for subject in subjects:
+                    subject_id = subject[0]
+                    for day in DAYS:
+                        for slot in TIMESLOTS[day]:
+                            if solver.Value(schedule[subject_id][day][slot]) == 1:
+                                self.db.save_schedule(subject_id, day, slot)
+                return True, "Emploi du temps généré avec succès (solution non optimale)"
+                
+            elif status == cp_model.INFEASIBLE:
+                self.logger.error("Le problème est infaisable - contraintes incompatibles")
+                return False, "Impossible de générer un emploi du temps : contraintes incompatibles"
+                
             else:
+                self.logger.error(f"Le solver n'a pas trouvé de solution (status: {status})")
                 return False, "Impossible de générer un emploi du temps avec ces contraintes"
+                
+        except ImportError as e:
+            self.logger.error(f"Erreur d'import de OR-Tools: {e}")
+            return False, "Impossible de charger le solver. Vérifiez l'installation de OR-Tools."
+            
         except Exception as e:
-            print(e)
+            self.logger.error(f"Erreur inattendue lors de la génération: {str(e)}", exc_info=True)
             return False, f"Erreur lors de la génération: {str(e)}"
+            
         finally:
-            print("Schedule generation attempt finished.")
-
+            self.logger.info("Fin de la tentative de génération d'emploi du temps")
+            
+            
 class ShuleTabApp(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -463,12 +517,33 @@ class ShuleTabApp(QMainWindow):
             self.class_schedule_combo.addItem(name, cid)
     
     def generate_schedule(self):
-        success, message = self.generator.generate()
-        if success:
-            QMessageBox.information(self, 'Succès', message)
-            self.refresh_class_schedule_combo()
-        else:
-            QMessageBox.warning(self, 'Erreur', message)
+        try:
+            logger.info("Tentative de génération de l'emploi du temps")
+            
+            # Vérifier qu'il y a des données à traiter
+            if not self.db.get_subjects():
+                logger.warning("Aucune matière n'est définie")
+                QMessageBox.warning(self, 'Erreur', 
+                    "Impossible de générer l'emploi du temps : aucune matière n'est définie.\n" +
+                    "Veuillez d'abord ajouter des matières dans l'onglet 'Matières'.")
+                return
+            
+            # Lancer la génération
+            success, message = self.generator.generate()
+            
+            if success:
+                logger.info("Génération réussie")
+                QMessageBox.information(self, 'Succès', message)
+                self.refresh_class_schedule_combo()
+            else:
+                logger.error(f"Échec de la génération: {message}")
+                QMessageBox.warning(self, 'Erreur', message)
+                
+        except Exception as e:
+            logger.error(f"Erreur inattendue lors de la génération: {str(e)}", exc_info=True)
+            QMessageBox.critical(self, 'Erreur', 
+                f"Une erreur inattendue s'est produite lors de la génération:\n{str(e)}\n\n" +
+                "Consultez les logs pour plus de détails.")
     
     def view_schedule(self):
         class_id = self.class_schedule_combo.currentData()
