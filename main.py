@@ -193,7 +193,7 @@ class ScheduleGenerator:
         self.db = db
         self.logger = logging.getLogger(__name__)
     
-    def generate(self):
+    def generate_old(self):
         try:
             self.logger.info("Début de la génération de l'emploi du temps")
             subjects = self.db.get_subjects()
@@ -252,11 +252,16 @@ class ScheduleGenerator:
 
             # Configuration et lancement du solver
             solver = cp_model.CpSolver()
-            #solver.parameters.max_time_in_seconds = 300  # 5 minutes max
-            
-            self.logger.info("Lancement du solver...")
+            solver.parameters.max_time_in_seconds = 10
+            solver.parameters.num_search_workers = 8
+            solver.parameters.log_search_progress = True
+            solver.parameters.cp_model_presolve = True
+            solver.parameters.cp_model_probing_level = 1
+            solver.parameters.enumerate_all_solutions = False
+
+            self.logger.info("Lancement du solver (temps max: 10s)...")
             status = solver.Solve(model)
-            
+
             if status == cp_model.OPTIMAL:
                 self.logger.info("Solution optimale trouvée!")
                 self.db.clear_schedules()
@@ -297,7 +302,116 @@ class ScheduleGenerator:
             
         finally:
             self.logger.info("Fin de la tentative de génération d'emploi du temps")
-            
+
+    def generate(self):
+        try:
+            self.logger.info("Début de la génération de l'emploi du temps (avancée)")
+            subjects = self.db.get_subjects()
+
+            if not subjects:
+                self.logger.warning("Aucune matière n'est définie dans la base de données")
+                return False, "Aucune matière définie"
+
+            total_subjects = len(subjects)
+            self.logger.info(f"Génération pour {total_subjects} matières")
+
+            # Regrouper les matières par classe
+            classes = {}
+            for s in subjects:
+                class_name = s[3]
+                if class_name not in classes:
+                    classes[class_name] = []
+                classes[class_name].append(s)
+
+            # Nettoyer les anciens emplois du temps
+            self.db.clear_schedules()
+            success_count = 0
+            fail_count = 0
+
+            # Parcours classe par classe
+            for class_name, class_subjects in classes.items():
+                self.logger.info(f"--- Génération pour la classe {class_name} ({len(class_subjects)} matières) ---")
+
+                # Création du modèle pour cette classe
+                model = cp_model.CpModel()
+                schedule = {}
+
+                # Variables
+                for subject in class_subjects:
+                    subject_id = subject[0]
+                    schedule[subject_id] = {}
+                    for day in DAYS:
+                        schedule[subject_id][day] = {}
+                        for slot_idx, slot in enumerate(TIMESLOTS[day]):
+                            schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
+
+                # Contrainte 1 : chaque matière occupe exactement "heures/semaine" créneaux
+                for subject in class_subjects:
+                    subject_id, name, teacher, cls, hours = subject
+                    all_slots = [schedule[subject_id][d][s] for d in DAYS for s in TIMESLOTS[d]]
+                    model.Add(sum(all_slots) == hours)
+
+                # Contrainte 2 : un enseignant ne peut enseigner deux cours en même temps (dans cette classe)
+                teachers_subjects = {}
+                for subject in class_subjects:
+                    teacher = subject[2]
+                    if teacher not in teachers_subjects:
+                        teachers_subjects[teacher] = []
+                    teachers_subjects[teacher].append(subject[0])
+
+                for teacher, subj_ids in teachers_subjects.items():
+                    for day in DAYS:
+                        for slot in TIMESLOTS[day]:
+                            model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
+
+                # Lancement du solver
+                solver = cp_model.CpSolver()
+                solver.parameters.max_time_in_seconds = 10
+                solver.parameters.num_search_workers = 8
+                solver.parameters.log_search_progress = False
+
+                self.logger.info(f"Lancement du solver pour la classe {class_name} (max 10s)...")
+                status = solver.Solve(model)
+
+                if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                    for subject in class_subjects:
+                        subject_id = subject[0]
+                        for day in DAYS:
+                            for slot in TIMESLOTS[day]:
+                                if solver.Value(schedule[subject_id][day][slot]) == 1:
+                                    self.db.save_schedule(subject_id, day, slot)
+                    success_count += 1
+                    self.logger.info(f"✅ Emploi du temps généré pour la classe {class_name}")
+                elif status == cp_model.INFEASIBLE:
+                    fail_count += 1
+                    self.logger.warning(f"⚠️ Contraintes incompatibles pour la classe {class_name}")
+                else:
+                    fail_count += 1
+                    self.logger.warning(f"⚠️ Aucune solution trouvée pour {class_name} (status={status})")
+
+            # Résumé final
+            if success_count == 0:
+                self.logger.error("Aucun emploi du temps n’a pu être généré.")
+                return False, "Échec : aucune classe n’a pu être planifiée."
+
+            summary = f"Emplois du temps générés pour {success_count} classe(s)."
+            if fail_count > 0:
+                summary += f" {fail_count} classe(s) n’ont pas pu être résolues."
+
+            self.logger.info(summary)
+            return True, summary
+
+        except ImportError as e:
+            self.logger.error(f"Erreur d'import de OR-Tools: {e}")
+            return False, "Impossible de charger le solver. Vérifiez l'installation de OR-Tools."
+
+        except Exception as e:
+            self.logger.error(f"Erreur inattendue lors de la génération: {str(e)}", exc_info=True)
+            return False, f"Erreur lors de la génération: {str(e)}"
+
+        finally:
+            self.logger.info("Fin de la tentative de génération d'emploi du temps")
+        
             
 class ShuleTabApp(QMainWindow):
     def __init__(self):
