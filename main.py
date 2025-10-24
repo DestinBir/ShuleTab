@@ -1,14 +1,16 @@
 import sys
 import sqlite3
+import csv
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                              QHBoxLayout, QTabWidget, QTableWidget, QTableWidgetItem,
                              QPushButton, QLabel, QLineEdit, QComboBox, QSpinBox,
-                             QMessageBox, QHeaderView)
+                             QMessageBox, QHeaderView, QFileDialog)
 from PyQt6.QtCore import Qt
 from ortools.sat.python import cp_model
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import cm
+import pandas as pd
 
 # Time slots definition
 TIMESLOTS = {
@@ -117,6 +119,53 @@ class Database:
                                 JOIN subjects sub ON sch.subject_id = sub.id
                                 JOIN teachers t ON sub.teacher_id = t.id
                                 WHERE sub.class_id = ?''', (class_id,)).fetchall()
+    
+    def import_from_csv(self, filename):
+        """Import data from CSV file"""
+        try:
+            with open(filename, 'r', encoding='utf-8') as f:
+                reader = csv.DictReader(f)
+                cursor = self.conn.cursor()
+                
+                for row in reader:
+                    teacher_name = row['NOMS'].strip()
+                    subject_name = row['COURS'].strip()
+                    classes_str = row['CLASSES'].strip()
+                    hours = int(row['HEURE_PAR_CLASSE'])
+                    
+                    # Add teacher
+                    cursor.execute('INSERT OR IGNORE INTO teachers (name) VALUES (?)', (teacher_name,))
+                    cursor.execute('SELECT id FROM teachers WHERE name = ?', (teacher_name,))
+                    teacher_id = cursor.fetchone()[0]
+                    
+                    # Handle multiple classes (comma separated)
+                    class_names = [c.strip() for c in classes_str.split(',')]
+                    
+                    for class_name in class_names:
+                        # Add class
+                        cursor.execute('INSERT OR IGNORE INTO classes (name) VALUES (?)', (class_name,))
+                        cursor.execute('SELECT id FROM classes WHERE name = ?', (class_name,))
+                        class_id = cursor.fetchone()[0]
+                        
+                        # Add subject
+                        cursor.execute('''INSERT INTO subjects (name, teacher_id, class_id, hours_per_week) 
+                                         VALUES (?, ?, ?, ?)''', (subject_name, teacher_id, class_id, hours))
+                
+                self.conn.commit()
+                return True, "Importation réussie"
+        except Exception as e:
+            return False, f"Erreur d'importation: {str(e)}"
+    
+    def excel_to_csv(self, excel_file, csv_file):
+        """Convert Excel to CSV"""
+        try:
+            df = pd.read_excel(excel_file)
+            # Clean column names
+            df.columns = df.columns.str.strip()
+            df.to_csv(csv_file, index=False, encoding='utf-8')
+            return True, "Conversion réussie"
+        except Exception as e:
+            return False, f"Erreur de conversion: {str(e)}"
 
 class ScheduleGenerator:
     def __init__(self, db):
@@ -258,6 +307,18 @@ class ShuleTabApp(QMainWindow):
     def create_subject_tab(self):
         widget = QWidget()
         layout = QVBoxLayout(widget)
+        
+        # Import buttons
+        import_layout = QHBoxLayout()
+        excel_btn = QPushButton('Convertir Excel → CSV')
+        excel_btn.clicked.connect(self.convert_excel)
+        import_layout.addWidget(excel_btn)
+        
+        csv_btn = QPushButton('Importer CSV')
+        csv_btn.clicked.connect(self.import_csv)
+        import_layout.addWidget(csv_btn)
+        import_layout.addStretch()
+        layout.addLayout(import_layout)
         
         form_layout = QHBoxLayout()
         form_layout.addWidget(QLabel('Matière:'))
@@ -477,6 +538,41 @@ class ShuleTabApp(QMainWindow):
         
         c.save()
         QMessageBox.information(self, 'Succès', f'PDF exporté: {filename}')
+    
+    def convert_excel(self):
+        """Convert Excel file to CSV"""
+        excel_file, _ = QFileDialog.getOpenFileName(self, 'Sélectionner fichier Excel', '', 
+                                                     'Excel Files (*.xlsx *.xls)')
+        if not excel_file:
+            return
+        
+        csv_file, _ = QFileDialog.getSaveFileName(self, 'Enregistrer CSV', '', 'CSV Files (*.csv)')
+        if not csv_file:
+            return
+        
+        success, message = self.db.excel_to_csv(excel_file, csv_file)
+        if success:
+            QMessageBox.information(self, 'Succès', f'{message}\nFichier: {csv_file}')
+        else:
+            QMessageBox.warning(self, 'Erreur', message)
+    
+    def import_csv(self):
+        """Import data from CSV"""
+        csv_file, _ = QFileDialog.getOpenFileName(self, 'Sélectionner fichier CSV', '', 
+                                                   'CSV Files (*.csv)')
+        if not csv_file:
+            return
+        
+        success, message = self.db.import_from_csv(csv_file)
+        if success:
+            QMessageBox.information(self, 'Succès', message)
+            self.refresh_teachers()
+            self.refresh_classes()
+            self.refresh_subjects()
+            self.refresh_subject_combos()
+            self.refresh_class_schedule_combo()
+        else:
+            QMessageBox.warning(self, 'Erreur', message)
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
