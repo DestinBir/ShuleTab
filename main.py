@@ -178,66 +178,72 @@ class ScheduleGenerator:
         
         model = cp_model.CpModel()
         
-        # Variables: schedule[subject_id][day][slot] = 1 if assigned
-        schedule = {}
-        for subject in subjects:
-            subject_id = subject[0]
-            schedule[subject_id] = {}
-            for day in DAYS:
-                schedule[subject_id][day] = {}
-                for slot_idx, slot in enumerate(TIMESLOTS[day]):
-                    schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
-        
-        # Constraint 1: Each subject gets exactly hours_per_week slots
-        for subject in subjects:
-            subject_id, name, teacher, class_name, hours = subject
-            total_slots = []
-            for day in DAYS:
-                for slot in TIMESLOTS[day]:
-                    total_slots.append(schedule[subject_id][day][slot])
-            model.Add(sum(total_slots) == hours)
-        
-        # Constraint 2: No teacher overlap
-        teachers_subjects = {}
-        for subject in subjects:
-            teacher = subject[2]
-            if teacher not in teachers_subjects:
-                teachers_subjects[teacher] = []
-            teachers_subjects[teacher].append(subject[0])
-        
-        for teacher, subj_ids in teachers_subjects.items():
-            for day in DAYS:
-                for slot in TIMESLOTS[day]:
-                    model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-        
-        # Constraint 3: No class overlap
-        classes_subjects = {}
-        for subject in subjects:
-            class_name = subject[3]
-            if class_name not in classes_subjects:
-                classes_subjects[class_name] = []
-            classes_subjects[class_name].append(subject[0])
-        
-        for class_name, subj_ids in classes_subjects.items():
-            for day in DAYS:
-                for slot in TIMESLOTS[day]:
-                    model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-        
-        # Solve
-        solver = cp_model.CpSolver()
-        status = solver.Solve(model)
-        
-        if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
-            self.db.clear_schedules()
+        try:
+            # Variables: schedule[subject_id][day][slot] = 1 if assigned
+            schedule = {}
             for subject in subjects:
                 subject_id = subject[0]
+                schedule[subject_id] = {}
+                for day in DAYS:
+                    schedule[subject_id][day] = {}
+                    for slot_idx, slot in enumerate(TIMESLOTS[day]):
+                        schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
+
+            # Constraint 1: Each subject gets exactly hours_per_week slots
+            for subject in subjects:
+                subject_id, name, teacher, class_name, hours = subject
+                total_slots = []
                 for day in DAYS:
                     for slot in TIMESLOTS[day]:
-                        if solver.Value(schedule[subject_id][day][slot]) == 1:
-                            self.db.save_schedule(subject_id, day, slot)
-            return True, "Emploi du temps généré avec succès"
-        else:
-            return False, "Impossible de générer un emploi du temps avec ces contraintes"
+                        total_slots.append(schedule[subject_id][day][slot])
+                model.Add(sum(total_slots) == hours)
+
+            # Constraint 2: No teacher overlap
+            teachers_subjects = {}
+            for subject in subjects:
+                teacher = subject[2]
+                if teacher not in teachers_subjects:
+                    teachers_subjects[teacher] = []
+                teachers_subjects[teacher].append(subject[0])
+
+            for teacher, subj_ids in teachers_subjects.items():
+                for day in DAYS:
+                    for slot in TIMESLOTS[day]:
+                        model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
+
+            # Constraint 3: No class overlap
+            classes_subjects = {}
+            for subject in subjects:
+                class_name = subject[3]
+                if class_name not in classes_subjects:
+                    classes_subjects[class_name] = []
+                classes_subjects[class_name].append(subject[0])
+
+            for class_name, subj_ids in classes_subjects.items():
+                for day in DAYS:
+                    for slot in TIMESLOTS[day]:
+                        model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
+
+            # Solve
+            solver = cp_model.CpSolver()
+            status = solver.Solve(model)
+
+            if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
+                self.db.clear_schedules()
+                for subject in subjects:
+                    subject_id = subject[0]
+                    for day in DAYS:
+                        for slot in TIMESLOTS[day]:
+                            if solver.Value(schedule[subject_id][day][slot]) == 1:
+                                self.db.save_schedule(subject_id, day, slot)
+                return True, "Emploi du temps généré avec succès"
+            else:
+                return False, "Impossible de générer un emploi du temps avec ces contraintes"
+        except Exception as e:
+            print(e)
+            return False, f"Erreur lors de la génération: {str(e)}"
+        finally:
+            print("Schedule generation attempt finished.")
 
 class ShuleTabApp(QMainWindow):
     def __init__(self):
