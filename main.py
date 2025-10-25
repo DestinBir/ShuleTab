@@ -226,7 +226,8 @@ class ScheduleGenerator:
                     # Exclure les cours fusionnés de cette contrainte
                     non_merged = [sid for sid in subj_ids 
                                  if not any(sid in group for group in merged_groups.values())]
-                    model.Add(sum(schedule[sid][day][slot] for sid in non_merged) <= 1)
+                    if non_merged:
+                        model.Add(sum(schedule[sid][day][slot] for sid in non_merged) <= 1)
 
         # Contrainte pour cours fusionnés : doivent être au même moment
         for (subj_name, teacher), group_ids in merged_groups.items():
@@ -237,14 +238,14 @@ class ScheduleGenerator:
                             model.Add(schedule[group_ids[i]][day][slot] == 
                                     schedule[group_ids[i+1]][day][slot])
 
-        # NOUVELLE Contrainte : Maximum 3 heures par jour pour un cours
+        # Contrainte : Maximum 3 heures par jour pour un cours
         for subject in subjects:
             subject_id = subject[0]
             for day in DAYS:
                 daily_hours = sum(schedule[subject_id][day][slot] for slot in TIMESLOTS[day])
                 model.Add(daily_hours <= 3)
 
-        # NOUVELLE Contrainte : Pas d'heures consécutives pour un même cours
+        # Contrainte : Pas d'heures consécutives pour un même cours
         for subject in subjects:
             subject_id = subject[0]
             for day in DAYS:
@@ -254,29 +255,12 @@ class ScheduleGenerator:
                     model.Add(schedule[subject_id][day][slots[i]] + 
                              schedule[subject_id][day][slots[i+1]] <= 1)
 
-        # Contrainte : Minimiser les trous dans la journée
-        for class_name, subj_ids in classes_subjects.items():
-            for day in DAYS:
-                slots = TIMESLOTS[day]
-                if len(slots) > 0:
-                    # Première heure occupée
-                    first_hour = model.NewIntVar(0, len(slots)-1, f'first_{class_name}_{day}')
-                    # Dernière heure occupée
-                    last_hour = model.NewIntVar(0, len(slots)-1, f'last_{class_name}_{day}')
-                    
-                    # Déterminer première et dernière heure
-                    for idx, slot in enumerate(slots):
-                        has_class = sum(schedule[sid][day][slot] for sid in subj_ids)
-                        # Si cours à cet index, first_hour <= idx
-                        model.Add(first_hour <= idx).OnlyEnforceIf(has_class >= 1)
-                        # Si cours à cet index, last_hour >= idx
-                        model.Add(last_hour >= idx).OnlyEnforceIf(has_class >= 1)
-
-        # Contrainte : Placer heures libres à la fin
+        # Contrainte : Minimiser les trous et placer heures libres à la fin
         gap_penalties = []
         for class_name, subj_ids in classes_subjects.items():
             for day in DAYS:
                 slots = TIMESLOTS[day]
+                
                 # Pénaliser si un slot vide est suivi d'un slot occupé
                 for i in range(len(slots) - 1):
                     curr_empty = model.NewBoolVar(f'empty_{class_name}_{day}_{i}')
@@ -285,14 +269,19 @@ class ScheduleGenerator:
                     curr_total = sum(schedule[sid][day][slots[i]] for sid in subj_ids)
                     next_total = sum(schedule[sid][day][slots[i+1]] for sid in subj_ids)
                     
+                    # curr_empty = 1 si curr_total == 0
                     model.Add(curr_total == 0).OnlyEnforceIf(curr_empty)
                     model.Add(curr_total >= 1).OnlyEnforceIf(curr_empty.Not())
+                    
+                    # next_full = 1 si next_total >= 1
                     model.Add(next_total >= 1).OnlyEnforceIf(next_full)
                     model.Add(next_total == 0).OnlyEnforceIf(next_full.Not())
                     
                     # Pénalité si vide suivi de plein
                     penalty = model.NewBoolVar(f'penalty_{class_name}_{day}_{i}')
                     model.AddBoolAnd([curr_empty, next_full]).OnlyEnforceIf(penalty)
+                    model.AddBoolOr([curr_empty.Not(), next_full.Not()]).OnlyEnforceIf(penalty.Not())
+                    
                     gap_penalties.append(penalty)
 
         # Équilibrer la charge hebdomadaire
@@ -335,7 +324,7 @@ class ScheduleGenerator:
             return True, msg
         else:
             return False, "Aucune solution trouvée"
-
+        
 class ShuleTabApp(QMainWindow):
     def __init__(self):
         super().__init__()
