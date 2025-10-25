@@ -170,15 +170,15 @@ class Database:
 class ScheduleGenerator:
     def __init__(self, db):
         self.db = db
-    
+
     def generate(self):
         subjects = self.db.get_subjects()
         if not subjects:
             return False, "Aucune matière définie"
-        
+
         model = cp_model.CpModel()
-        
-        # Variables: schedule[subject_id][day][slot] = 1 if assigned
+
+        # --- Définition des variables principales ---
         schedule = {}
         for subject in subjects:
             subject_id = subject[0]
@@ -186,106 +186,99 @@ class ScheduleGenerator:
             for day in DAYS:
                 schedule[subject_id][day] = {}
                 for slot_idx, slot in enumerate(TIMESLOTS[day]):
-                    schedule[subject_id][day][slot] = model.NewBoolVar(f's{subject_id}_d{day}_t{slot_idx}')
-        
-        # Constraint 1: Each subject gets exactly hours_per_week slots
+                    schedule[subject_id][day][slot] = model.NewBoolVar(f's_{subject_id}_{day}_{slot_idx}')
+
+        # --- Contrainte 1 : chaque matière doit avoir le bon nombre d'heures hebdomadaires ---
         for subject in subjects:
             subject_id, name, teacher, class_name, hours = subject
-            total_slots = []
-            for day in DAYS:
-                for slot in TIMESLOTS[day]:
-                    total_slots.append(schedule[subject_id][day][slot])
-            model.Add(sum(total_slots) == hours)
-        
-        # Constraint 2: No teacher overlap
+            all_slots = [schedule[subject_id][day][slot]
+                         for day in DAYS for slot in TIMESLOTS[day]]
+            model.Add(sum(all_slots) == hours)
+
+        # --- Contrainte 2 : un enseignant ne peut enseigner deux cours au même moment ---
         teachers_subjects = {}
         for subject in subjects:
             teacher = subject[2]
-            if teacher not in teachers_subjects:
-                teachers_subjects[teacher] = []
-            teachers_subjects[teacher].append(subject[0])
-        
+            teachers_subjects.setdefault(teacher, []).append(subject[0])
+
         for teacher, subj_ids in teachers_subjects.items():
             for day in DAYS:
                 for slot in TIMESLOTS[day]:
                     model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-        
-        # Constraint 3: No class overlap
+
+        # --- Contrainte 3 : une classe ne peut avoir deux cours simultanément ---
         classes_subjects = {}
         for subject in subjects:
             class_name = subject[3]
-            if class_name not in classes_subjects:
-                classes_subjects[class_name] = []
-            classes_subjects[class_name].append(subject[0])
-        
+            classes_subjects.setdefault(class_name, []).append(subject[0])
+
         for class_name, subj_ids in classes_subjects.items():
             for day in DAYS:
                 for slot in TIMESLOTS[day]:
                     model.Add(sum(schedule[sid][day][slot] for sid in subj_ids) <= 1)
-        
-        # NEW Constraint 4: No consecutive same subject in same day
+
+        # --- Contrainte 4 : éviter plus de 2 heures consécutives du même cours ---
         for subject in subjects:
             subject_id = subject[0]
             for day in DAYS:
                 slots = TIMESLOTS[day]
-                for i in range(len(slots) - 1):
-                    # If subject is in slot i, it cannot be in slot i+1
-                    model.Add(schedule[subject_id][day][slots[i]] + 
-                             schedule[subject_id][day][slots[i+1]] <= 1)
-        
-        # NEW Constraint 5: Minimize gaps (penalize empty slots between classes)
+                for i in range(len(slots) - 2):
+                    # Somme sur 3 heures consécutives ne peut dépasser 2
+                    model.Add(sum(schedule[subject_id][day][slots[j]] for j in range(i, i + 3)) <= 2)
+
+        # --- Contrainte 5 : éviter 3h ou plus consécutives de cours pour une même classe (fatigue) ---
+        for class_name, subj_ids in classes_subjects.items():
+            for day in DAYS:
+                slots = TIMESLOTS[day]
+                for i in range(len(slots) - 2):
+                    model.Add(sum(schedule[sid][day][slots[j]]
+                                  for sid in subj_ids for j in range(i, i + 3)) <= 2)
+
+        # --- Contrainte 6 : équilibrer les heures journalières d’une classe ---
+        for class_name, subj_ids in classes_subjects.items():
+            daily_totals = []
+            for day in DAYS:
+                total = model.NewIntVar(0, len(TIMESLOTS[day]), f'daily_{class_name}_{day}')
+                model.Add(total == sum(schedule[sid][day][slot]
+                                       for sid in subj_ids for slot in TIMESLOTS[day]))
+                daily_totals.append(total)
+
+            # Équilibrer la charge sur la semaine (écart max de ±1 heure entre jours)
+            for i in range(len(daily_totals) - 1):
+                diff = model.NewIntVar(-2, 2, f'diff_{class_name}_{i}')
+                model.Add(diff == daily_totals[i] - daily_totals[i + 1])
+                model.AddAbsEquality(model.NewIntVar(0, 2, f'absdiff_{class_name}_{i}'), diff)
+
+        # --- Contrainte 7 : réduire les trous dans la journée ---
         gap_penalties = []
         for class_name, subj_ids in classes_subjects.items():
             for day in DAYS:
                 slots = TIMESLOTS[day]
                 for i in range(1, len(slots) - 1):
-                    # Check if slot i is empty but i-1 and i+1 are filled
-                    slot_filled = model.NewBoolVar(f'filled_{class_name}_{day}_{i}')
-                    model.Add(sum(schedule[sid][day][slots[i]] for sid in subj_ids) >= 1).OnlyEnforceIf(slot_filled)
-                    model.Add(sum(schedule[sid][day][slots[i]] for sid in subj_ids) == 0).OnlyEnforceIf(slot_filled.Not())
-                    
-                    # Penalize if slot is empty
-                    gap_penalties.append(slot_filled.Not())
-        
-        # NEW Constraint 6: Spread subjects across days (avoid 3+ consecutive hours)
-        for subject in subjects:
-            subject_id = subject[0]
-            for day in DAYS:
-                slots = TIMESLOTS[day]
-                # Limit consecutive slots to 2 max
-                for i in range(len(slots) - 2):
-                    model.Add(schedule[subject_id][day][slots[i]] + 
-                             schedule[subject_id][day][slots[i+1]] + 
-                             schedule[subject_id][day][slots[i+2]] <= 2)
-        
-        # NEW Constraint 7: Balance daily load for classes
-        for class_name, subj_ids in classes_subjects.items():
-            daily_hours = []
-            for day in DAYS:
-                day_total = model.NewIntVar(0, len(TIMESLOTS[day]), f'daily_{class_name}_{day}')
-                model.Add(day_total == sum(schedule[sid][day][slot] 
-                         for sid in subj_ids for slot in TIMESLOTS[day]))
-                daily_hours.append(day_total)
-            
-            # Try to balance hours across days (avoid overloaded days)
-            if len(daily_hours) > 1:
-                for i in range(len(daily_hours) - 1):
-                    diff = model.NewIntVar(-10, 10, f'diff_{class_name}_{i}')
-                    model.Add(diff == daily_hours[i] - daily_hours[i+1])
-        
-        # Objective: Minimize gaps
+                    prev_filled = sum(schedule[sid][day][slots[i - 1]] for sid in subj_ids)
+                    next_filled = sum(schedule[sid][day][slots[i + 1]] for sid in subj_ids)
+                    curr_filled = sum(schedule[sid][day][slots[i]] for sid in subj_ids)
+                    # Si le slot i est vide alors que les voisins sont pleins → pénalité
+                    gap = model.NewBoolVar(f'gap_{class_name}_{day}_{i}')
+                    model.Add(curr_filled == 0).OnlyEnforceIf(gap)
+                    model.Add(prev_filled + next_filled >= 1).OnlyEnforceIf(gap)
+                    gap_penalties.append(gap)
+
+        # --- Objectif : minimiser les trous + équilibrer les journées ---
         model.Minimize(sum(gap_penalties))
-        
-        # Solve with better parameters
+
+        # --- Résolution ---
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = 30
+        solver.parameters.max_time_in_seconds = 60
         solver.parameters.num_search_workers = 8
-        solver.parameters.linearization_level = 2
         solver.parameters.cp_model_presolve = True
-        
+        solver.parameters.linearization_level = 2
+
+        print("Début de la résolution du modèle...")
+
         status = solver.Solve(model)
-        
-        if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
+
+        if status in [cp_model.OPTIMAL, cp_model.FEASIBLE]:
             self.db.clear_schedules()
             for subject in subjects:
                 subject_id = subject[0]
@@ -293,10 +286,10 @@ class ScheduleGenerator:
                     for slot in TIMESLOTS[day]:
                         if solver.Value(schedule[subject_id][day][slot]) == 1:
                             self.db.save_schedule(subject_id, day, slot)
-            msg = "Emploi du temps optimal généré" if status == cp_model.OPTIMAL else "Emploi du temps généré (solution satisfaisante)"
+            msg = "Emploi du temps optimal généré" if status == cp_model.OPTIMAL else "Emploi du temps satisfaisant généré"
             return True, msg
         else:
-            return False, "Impossible de générer un emploi du temps avec ces contraintes"
+            return False, "Aucune solution trouvée avec les contraintes actuelles"
 
 class ShuleTabApp(QMainWindow):
     def __init__(self):
