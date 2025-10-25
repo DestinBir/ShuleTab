@@ -25,7 +25,7 @@ TIMESLOTS = {
 DAYS = list(TIMESLOTS.keys())
 
 class Database:
-    def __init__(self, db_name='shuletab.db'):
+    def __init__(self, db_name='data.db'):
         self.conn = sqlite3.connect(db_name)
         self.create_tables()
     
@@ -131,7 +131,7 @@ class Database:
                     teacher_name = row['NOMS'].strip()
                     subject_name = row['COURS'].strip()
                     classes_str = row['CLASSES'].strip()
-                    hours = int(row['HEURE_PAR_CLASSE'])
+                    hours = int(row['HEURE_PAR_SEMAINE'])
                     
                     # Add teacher
                     cursor.execute('INSERT OR IGNORE INTO teachers (name) VALUES (?)', (teacher_name,))
