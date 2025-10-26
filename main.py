@@ -11,8 +11,13 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import cm
 import pandas as pd
-from tqdm import tqdm
 from typing import Any, Dict, List, Tuple
+import logging
+
+logger = logging.getLogger(__name__)
+# Configure default logging si l'appelant ne l'a pas fait
+if not logging.getLogger().handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # Time slots definition
 TIMESLOTS = {
