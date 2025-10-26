@@ -202,6 +202,10 @@ class ScheduleGenerator:
         self.num_workers = num_workers
 
     def generate(self) -> Tuple[bool, str]:
+        # Ajoutez avant la ligne "model = cp_model.CpModel()"
+        total_hours = sum(s[4] for s in subjects)
+        total_slots = sum(len(TIMESLOTS[d]) for d in DAYS)
+        print(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
         try:
             logger.info("Début génération emploi du temps")
             subjects = self.db.get_subjects()
