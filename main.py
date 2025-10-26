@@ -175,6 +175,7 @@ class Database:
         except Exception as e:
             return False, f"Erreur de conversion: {str(e)}"
 
+
 class ScheduleGenerator:
     """
     Générateur d'emploi du temps optimisé avec OR-Tools CP-SAT.
@@ -187,8 +188,6 @@ class ScheduleGenerator:
     def __init__(
         self,
         db: Any,
-        DAYS: List[str],
-        TIMESLOTS: Dict[str, List[str]],
         time_limit_seconds: int = 120,
         gap_weight: int = 100,
         balance_weight: int = 1,
@@ -350,15 +349,6 @@ class ScheduleGenerator:
 
             logger.info("Occupancy variables créées pour %d classes", len(classes_subjects))
 
-            # Contrainte : maximum 3 heures par jour pour un même cours
-            for subject in subjects:
-                sid = subject[0]
-                for d_idx, day in enumerate(self.DAYS):
-                    daily_sum = sum(
-                        schedule[(sid, d_idx, t_idx)] for t_idx in range(len(self.TIMESLOTS[day]))
-                    )
-                    model.Add(daily_sum <= 3)
-
             # Contrainte : pas d'heures consécutives pour un même cours
             for subject in subjects:
                 sid = subject[0]
@@ -384,22 +374,18 @@ class ScheduleGenerator:
                         curr_empty = model.NewBoolVar(f"empty_{class_name}_d{d_idx}_t{t_idx}")
                         next_full = model.NewBoolVar(f"full_{class_name}_d{d_idx}_t{t_idx+1}")
 
-                        # Réification correcte (occ ∈ {0,1})
-                        # occ_curr == 0 <=> curr_empty
+                        # Correction: occ_curr == 0 <=> curr_empty
                         model.Add(occ_curr == 0).OnlyEnforceIf(curr_empty)
-                        model.Add(occ_curr >= 1).OnlyEnforceIf(curr_empty.Not())
+                        model.Add(occ_curr == 1).OnlyEnforceIf(curr_empty.Not())
 
-                        # occ_next == 1 <=> next_full
+                        # Correction: occ_next == 1 <=> next_full
                         model.Add(occ_next == 1).OnlyEnforceIf(next_full)
-                        model.Add(occ_next <= 0).OnlyEnforceIf(next_full.Not())
+                        model.Add(occ_next == 0).OnlyEnforceIf(next_full.Not())
 
                         # penalty = curr_empty AND next_full (linéairement réifié)
                         penalty = model.NewBoolVar(f"gap_pen_{class_name}_d{d_idx}_t{t_idx}")
-                        # penalty <= curr_empty
                         model.Add(penalty <= curr_empty)
-                        # penalty <= next_full
                         model.Add(penalty <= next_full)
-                        # penalty >= curr_empty + next_full - 1
                         model.Add(penalty >= curr_empty + next_full - 1)
 
                         gap_penalties.append(penalty)
@@ -441,8 +427,6 @@ class ScheduleGenerator:
             solver = cp_model.CpSolver()
             solver.parameters.max_time_in_seconds = self.time_limit_seconds
             solver.parameters.num_search_workers = self.num_workers
-            # Activer logging interne si nécessaire:
-            # solver.parameters.log_search_progress = True
 
             logger.info("Lancement du solveur (time_limit=%ds, workers=%d)", self.time_limit_seconds, self.num_workers)
             status = solver.Solve(model)
@@ -450,7 +434,6 @@ class ScheduleGenerator:
 
             if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
                 logger.info("Solution trouvée. Sauvegarde en base...")
-                # Clear et sauvegarde
                 self.db.clear_schedules()
                 saved_count = 0
                 for subject in subjects:
@@ -459,7 +442,6 @@ class ScheduleGenerator:
                         for t_idx, slot in enumerate(self.TIMESLOTS[day]):
                             val = solver.Value(schedule[(sid, d_idx, t_idx)])
                             if val == 1:
-                                # sauvegarder avec le label du créneau
                                 try:
                                     self.db.save_schedule(sid, day, self.TIMESLOTS[day][t_idx])
                                     saved_count += 1
@@ -476,11 +458,12 @@ class ScheduleGenerator:
             logger.exception("Exception lors de la génération d'emploi du temps: %s", str(e))
             return False, f"Erreur interne: {e}"
 
+
 class ShuleTabApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.db = Database()
-        self.generator = ScheduleGenerator(self.db, days=DAYS, timeslots=TIMESLOTS)
+        self.generator = ScheduleGenerator(self.db)
         self.init_ui()
     
     def init_ui(self):
