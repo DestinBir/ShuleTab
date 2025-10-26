@@ -410,7 +410,6 @@ class ScheduleGenerator:
             return False, "Aucune solution trouvée"
 
 
-s=ScheduleGenerator(db=Database(), days=DAYS, timeslots=TIMESLOTS)
 class ShuleTabApp(QMainWindow):
     def __init__(self):
         super().__init__()
