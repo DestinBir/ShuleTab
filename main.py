@@ -926,8 +926,8 @@ class ShuleTabApp(QMainWindow):
         self.schedule_table.setRowCount(max_slots)
         
         grid = {day: {slot: '' for slot in TIMESLOTS[day]} for day in DAYS}
-        for day, slot, subject, teacher in schedule:
-            grid[day][slot] = f"{subject}\n({teacher})"
+        for day, slot, subject, teacher_id in schedule:
+            grid[day][slot] = f"{subject}({teacher_id})"
         
         for row, slot_idx in enumerate(range(max_slots)):
             timeslot_label = TIMESLOTS['Lundi'][slot_idx] if slot_idx < len(TIMESLOTS['Lundi']) else ''
