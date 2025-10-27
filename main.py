@@ -919,20 +919,20 @@ class ShuleTabApp(QMainWindow):
         class_id = self.class_schedule_combo.currentData()
         if not class_id:
             return
-        
+
         schedule = self.db.get_schedule_by_class(class_id)
-        
+
         max_slots = max(len(TIMESLOTS[day]) for day in DAYS)
         self.schedule_table.setRowCount(max_slots)
-        
+
         grid = {day: {slot: '' for slot in TIMESLOTS[day]} for day in DAYS}
         for day, slot, subject, teacher_id in schedule:
             grid[day][slot] = f"{subject}({teacher_id})"
-        
+
         for row, slot_idx in enumerate(range(max_slots)):
             timeslot_label = TIMESLOTS['Lundi'][slot_idx] if slot_idx < len(TIMESLOTS['Lundi']) else ''
             self.schedule_table.setItem(row, 0, QTableWidgetItem(timeslot_label))
-            
+
             for col, day in enumerate(DAYS):
                 if slot_idx < len(TIMESLOTS[day]):
                     slot = TIMESLOTS[day][slot_idx]
@@ -940,7 +940,7 @@ class ShuleTabApp(QMainWindow):
                     self.schedule_table.setItem(row, col + 1, QTableWidgetItem(content))
                 else:
                     self.schedule_table.setItem(row, col + 1, QTableWidgetItem(''))
-        
+
         self.schedule_table.resizeColumnsToContents()
     
     def export_pdf(self):
@@ -948,20 +948,20 @@ class ShuleTabApp(QMainWindow):
         if not class_id:
             QMessageBox.warning(self, 'Erreur', 'Sélectionnez une classe')
             return
-        
+
         class_name = self.class_schedule_combo.currentText()
         schedule = self.db.get_schedule_by_class(class_id)
-        
+
         filename = f"emploi_temps_{class_name}.pdf"
         c = canvas.Canvas(filename, pagesize=landscape(A4))
-        
+
         c.setFont("Helvetica-Bold", 16)
         c.drawString(2*cm, 20*cm, f"Emploi du Temps - {class_name}")
-        
+
         grid = {day: {slot: '' for slot in TIMESLOTS[day]} for day in DAYS}
-        for day, slot, subject, teacher in schedule:
-            grid[day][slot] = f"{subject} ({teacher})"
-        
+        for day, slot, subject, teacher_id in schedule:
+            grid[day][slot] = f"{subject}({teacher_id})"
+
         y_start = 18*cm
         col_width = 4*cm
         row_height = 1.2*cm
