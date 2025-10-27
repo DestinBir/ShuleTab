@@ -393,19 +393,19 @@ class PDFExporter:
     def export_all_pdfs(self):
         """Exporte tous les PDFs"""
         messages = []
-
+    
         # PDF classes
         success, msg = self.export_class_schedules("emplois_temps_classes.pdf")
         messages.append(msg)
-
+    
         # PDF enseignants
         success, msg = self.export_teacher_summary("charge_enseignants.pdf")
         messages.append(msg)
-
-        # PDF général
-        success, msg = self.export_master_schedule("emploi_temps_general.pdf")
+    
+        # Excel général (au lieu de PDF)
+        success, msg = self.export_master_schedule("emploi_temps_general.xlsx")
         messages.append(msg)
-
+    
         logger.info('Exportation', '\n'.join(messages))
 
     
