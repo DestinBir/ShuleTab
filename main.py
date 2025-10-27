@@ -207,7 +207,7 @@ class ScheduleGenerator:
     Générateur d'emploi du temps avec priorité aux cours fusionnés (parallèles)
     """
 
-    def __init__(self, db: Any, max_attempts: int = 5000):
+    def __init__(self, db: Any, max_attempts: int = 2000):
         self.db = db
         self.DAYS = DAYS
         self.TIMESLOTS = TIMESLOTS
