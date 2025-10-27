@@ -198,9 +198,10 @@ class Database:
             return True, "Conversion réussie"
         except Exception as e:
             return False, f"Erreur de conversion: {str(e)}"
+
 class ScheduleGenerator:
     """
-    Générateur d'emploi du temps avec algorithme glouton simple
+    Générateur d'emploi du temps avec priorité aux cours fusionnés (parallèles)
     """
 
     def __init__(self, db: Any, max_attempts: int = 1000):
@@ -211,52 +212,49 @@ class ScheduleGenerator:
 
     def generate(self) -> Tuple[bool, str]:
         try:
-            logger.info("Début génération emploi du temps (algorithme simple)")
+            logger.info("Début de la génération (priorité aux cours fusionnés)")
             subjects = self.db.get_subjects()
-            
             if not subjects:
                 return False, "Aucune matière définie"
 
-            # Diagnostic
             total_hours = sum(s[4] for s in subjects)
             total_slots = sum(len(self.TIMESLOTS[d]) for d in self.DAYS)
             logger.info(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
-            
-            if total_hours > total_slots * 0.8:  # Si > 80% des créneaux
-                logger.warning("Emploi du temps très chargé, peut être difficile")
 
-            # Construire liste des créneaux disponibles
-            all_slots = []
-            for day_idx, day in enumerate(self.DAYS):
-                for slot_idx, slot in enumerate(self.TIMESLOTS[day]):
-                    all_slots.append((day_idx, day, slot_idx, slot))
+            if total_hours > total_slots * 0.8:
+                logger.warning("⚠️ Emploi du temps très chargé (risque de conflit)")
 
-            # Grouper les matières fusionnées
+            # Création de tous les créneaux possibles
+            all_slots = [
+                (day_idx, day, slot_idx, slot)
+                for day_idx, day in enumerate(self.DAYS)
+                for slot_idx, slot in enumerate(self.TIMESLOTS[day])
+            ]
+
+            # Construire groupes fusionnés
             merged_groups = self._build_merged_groups(subjects)
-            
-            # Trier les matières par nombre d'heures (décroissant)
-            subjects_sorted = sorted(subjects, key=lambda x: x[4], reverse=True)
 
-            # Tentatives avec randomisation
+            # Trier : fusionnés d'abord, puis par nombre d'heures décroissant
+            subjects_sorted = sorted(
+                subjects, key=lambda s: (not s[5], -s[4])
+            )
+
             for attempt in range(self.max_attempts):
                 schedule = self._try_generate_schedule(subjects_sorted, all_slots, merged_groups)
-                
                 if schedule:
-                    # Sauvegarder
                     self.db.clear_schedules()
                     for (subject_id, day, slot) in schedule:
                         self.db.save_schedule(subject_id, day, slot)
-                    
-                    logger.info(f"Solution trouvée (tentative {attempt + 1}/{self.max_attempts})")
-                    return True, f"Emploi du temps généré (tentative {attempt + 1})"
-                
-                if attempt % 100 == 0 and attempt > 0:
-                    logger.info(f"Tentative {attempt}/{self.max_attempts}...")
+                    logger.info(f"✅ Emploi du temps généré (tentative {attempt + 1})")
+                    return True, f"Emploi du temps généré avec succès (tentative {attempt + 1})"
 
-            return False, f"Aucune solution trouvée après {self.max_attempts} tentatives"
+                if attempt % 100 == 0 and attempt > 0:
+                    logger.info(f"Tentative {attempt}/{self.max_attempts} sans succès...")
+
+            return False, "Aucune solution trouvée après toutes les tentatives"
 
         except Exception as e:
-            logger.exception(f"Exception: {e}")
+            logger.exception(f"Erreur: {e}")
             return False, f"Erreur: {e}"
 
     def _build_merged_groups(self, subjects):
@@ -264,7 +262,7 @@ class ScheduleGenerator:
         merged_groups = {}
         merged_key_to_gid = {}
         next_gid = 0
-        
+
         for subject in subjects:
             subject_id, name, teacher, class_name, hours, is_merged = subject
             if is_merged:
@@ -274,101 +272,97 @@ class ScheduleGenerator:
                     merged_groups[next_gid] = []
                     next_gid += 1
                 merged_groups[merged_key_to_gid[key]].append(subject_id)
-        
-        # Map subject_id -> group_id
+
         sid_to_gid = {}
         for gid, sids in merged_groups.items():
             for sid in sids:
                 sid_to_gid[sid] = gid
-        
+
         return sid_to_gid
 
     def _try_generate_schedule(self, subjects, all_slots, merged_groups):
-        """Tente de générer un emploi du temps"""
+        """Génère l'emploi du temps en 2 phases : fusionnés → non fusionnés"""
         schedule = []
-        
-        # Occupation par enseignant et classe
-        teacher_busy = {}  # {(day_idx, slot_idx): [teacher_names]}
-        class_busy = {}    # {(day_idx, slot_idx): [class_names]}
-        subject_placed = {}  # {subject_id: [(day_idx, slot_idx)]}
-        group_placed = {}  # {group_id: [(day_idx, slot_idx)]}
-        
-        # Randomiser l'ordre des créneaux
+        teacher_busy = {}
+        class_busy = {}
+        subject_placed = {}
+        group_placed = {}
+
         slots_shuffled = all_slots.copy()
         random.shuffle(slots_shuffled)
-        
+
+        # Phase 1️⃣ : placer d'abord les matières fusionnées
+        merged_subjects = [s for s in subjects if s[5] == 1]
+        if merged_subjects:
+            ok = self._place_subjects(merged_subjects, schedule, slots_shuffled,
+                                      teacher_busy, class_busy, subject_placed, group_placed, merged_groups)
+            if not ok:
+                return None  # Échec → inutile de continuer
+
+        # Phase 2️⃣ : placer les autres matières
+        normal_subjects = [s for s in subjects if s[5] == 0]
+        ok = self._place_subjects(normal_subjects, schedule, slots_shuffled,
+                                  teacher_busy, class_busy, subject_placed, group_placed, merged_groups)
+        if not ok:
+            return None
+
+        return schedule
+
+    def _place_subjects(self, subjects, schedule, slots_shuffled,
+                        teacher_busy, class_busy, subject_placed, group_placed, merged_groups):
+        """Sous-fonction générique pour placer les matières"""
         for subject in subjects:
             subject_id, name, teacher, class_name, hours, is_merged = subject
-            
-            # Vérifier si fusionné
+            placed_count = 0
+
+            # Si matière fusionnée déjà planifiée via le groupe
             if subject_id in merged_groups:
-                group_id = merged_groups[subject_id]
-                if group_id in group_placed:
-                    # Déjà placé par un autre sujet du groupe
-                    for day_idx, slot_idx in group_placed[group_id]:
+                gid = merged_groups[subject_id]
+                if gid in group_placed:
+                    for day_idx, slot_idx in group_placed[gid]:
                         day = self.DAYS[day_idx]
                         slot = self.TIMESLOTS[day][slot_idx]
                         schedule.append((subject_id, day, slot))
                     continue
-            
-            placed_count = 0
-            tried_slots = []
-            
+
             for day_idx, day, slot_idx, slot in slots_shuffled:
                 if placed_count >= hours:
                     break
-                
-                # Vérifier disponibilité enseignant
-                if (day_idx, slot_idx) in teacher_busy:
-                    if teacher in teacher_busy[(day_idx, slot_idx)]:
-                        continue
-                
-                # Vérifier disponibilité classe
-                if (day_idx, slot_idx) in class_busy:
-                    if class_name in class_busy[(day_idx, slot_idx)]:
-                        continue
-                
-                # Vérifier pas de consécutifs pour ce sujet ce jour
+
+                # Vérifier la disponibilité enseignant
+                if (day_idx, slot_idx) in teacher_busy and teacher in teacher_busy[(day_idx, slot_idx)]:
+                    continue
+
+                # Vérifier la disponibilité classe
+                if (day_idx, slot_idx) in class_busy and class_name in class_busy[(day_idx, slot_idx)]:
+                    continue
+
+                # Vérifier qu’il n’y a pas de cours consécutif le même jour
                 if subject_id in subject_placed:
-                    day_slots = [s for d, s in subject_placed[subject_id] if d == day_idx]
-                    if slot_idx - 1 in day_slots or slot_idx + 1 in day_slots:
+                    same_day_slots = [s for d, s in subject_placed[subject_id] if d == day_idx]
+                    if slot_idx - 1 in same_day_slots or slot_idx + 1 in same_day_slots:
+                        continue
+                    if len(same_day_slots) >= 5:
                         continue
 
-                    # Limiter à 5h par jour
-                    if len(day_slots) >= 5:
-                        continue
-                
-                # Placer le cours
+                # ✅ Placer le cours
                 schedule.append((subject_id, day, slot))
-                
-                # Marquer occupé
-                if (day_idx, slot_idx) not in teacher_busy:
-                    teacher_busy[(day_idx, slot_idx)] = []
-                teacher_busy[(day_idx, slot_idx)].append(teacher)
-                
-                if (day_idx, slot_idx) not in class_busy:
-                    class_busy[(day_idx, slot_idx)] = []
-                class_busy[(day_idx, slot_idx)].append(class_name)
-                
-                if subject_id not in subject_placed:
-                    subject_placed[subject_id] = []
-                subject_placed[subject_id].append((day_idx, slot_idx))
-                
-                # Si fusionné, enregistrer pour le groupe
+
+                teacher_busy.setdefault((day_idx, slot_idx), []).append(teacher)
+                class_busy.setdefault((day_idx, slot_idx), []).append(class_name)
+                subject_placed.setdefault(subject_id, []).append((day_idx, slot_idx))
+
+                # Si fusionné → enregistrer pour le groupe
                 if subject_id in merged_groups:
-                    group_id = merged_groups[subject_id]
-                    if group_id not in group_placed:
-                        group_placed[group_id] = []
-                    group_placed[group_id].append((day_idx, slot_idx))
-                
+                    gid = merged_groups[subject_id]
+                    group_placed.setdefault(gid, []).append((day_idx, slot_idx))
+
                 placed_count += 1
-            
-            # Vérifier si toutes les heures ont été placées
+
             if placed_count < hours:
-                return None  # Échec pour ce sujet
-        
-        return schedule
-            
+                return False  # Échec de placement pour cette matière
+        return True
+    
 class PDFExporter:
     """Exportation PDF des emplois du temps"""
     
@@ -389,23 +383,21 @@ class PDFExporter:
 
     def export_all_pdfs(self):
         """Exporte tous les PDFs"""
-        exporter = PDFExporter(self.db)
-
         messages = []
 
         # PDF classes
-        success, msg = exporter.export_class_schedules("emplois_temps_classes.pdf")
+        success, msg = self.export_class_schedules("emplois_temps_classes.pdf")
         messages.append(msg)
 
         # PDF enseignants
-        success, msg = exporter.export_teacher_summary("charge_enseignants.pdf")
+        success, msg = self.export_teacher_summary("charge_enseignants.pdf")
         messages.append(msg)
 
         # PDF général
-        success, msg = exporter.export_master_schedule("emploi_temps_general.pdf")
+        success, msg = self.export_master_schedule("emploi_temps_general.pdf")
         messages.append(msg)
 
-        QMessageBox.information(self, 'Exportation', '\n'.join(messages))
+        logger.info('Exportation', '\n'.join(messages))
 
     
     def export_class_schedules(self, filename="emplois_temps_classes.pdf"):
@@ -523,7 +515,7 @@ class PDFExporter:
         
         # Créer mapping teacher_name -> teacher_id
         teachers = self.db.get_teachers()
-        teacher_name_to_id = {name: id for id, name in teachers}
+        teacher_name_to_id = {teacher_name: teacher_id for teacher_id, teacher_name in teachers}
         
         # Organiser les données
         grid = {}
