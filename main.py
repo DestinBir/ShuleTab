@@ -668,6 +668,7 @@ class ShuleTabApp(QMainWindow):
         super().__init__()
         self.db = Database()
         self.generator = ScheduleGenerator(self.db)
+        self.exporter = PDFExporter(self.db)
         self.init_ui()
     
     def init_ui(self):
@@ -792,9 +793,13 @@ class ShuleTabApp(QMainWindow):
         view_btn.clicked.connect(self.view_schedule)
         btn_layout.addWidget(view_btn)
         
-        pdf_btn = QPushButton('Exporter PDF')
+        pdf_btn = QPushButton('Exporter PDF (Classe)')
         pdf_btn.clicked.connect(self.export_pdf)
         btn_layout.addWidget(pdf_btn)
+        
+        pdf_all_btn = QPushButton('Exporter Tous les PDFs')
+        pdf_all_btn.clicked.connect(self.export_all_pdfs)
+        btn_layout.addWidget(pdf_all_btn)
         
         layout.addLayout(btn_layout)
         
@@ -888,6 +893,26 @@ class ShuleTabApp(QMainWindow):
         else:
             QMessageBox.warning(self, 'Erreur', message)
     
+    def export_all_pdfs(self):
+        """Exporte tous les PDFs"""
+        exporter = PDFExporter(self.db)
+
+        messages = []
+
+        # PDF classes
+        success, msg = exporter.export_class_schedules("emplois_temps_classes.pdf")
+        messages.append(msg)
+
+        # PDF enseignants
+        success, msg = exporter.export_teacher_summary("charge_enseignants.pdf")
+        messages.append(msg)
+
+        # PDF général
+        success, msg = exporter.export_master_schedule("emploi_temps_general.pdf")
+        messages.append(msg)
+
+        QMessageBox.information(self, 'Exportation', '\n'.join(messages))
+
     def view_schedule(self):
         class_id = self.class_schedule_combo.currentData()
         if not class_id:
@@ -915,49 +940,6 @@ class ShuleTabApp(QMainWindow):
                     self.schedule_table.setItem(row, col + 1, QTableWidgetItem(''))
         
         self.schedule_table.resizeColumnsToContents()
-    
-    def export_pdf(self):
-        class_id = self.class_schedule_combo.currentData()
-        if not class_id:
-            QMessageBox.warning(self, 'Erreur', 'Sélectionnez une classe')
-            return
-        
-        class_name = self.class_schedule_combo.currentText()
-        schedule = self.db.get_schedule_by_class(class_id)
-        
-        filename = f"emploi_temps_{class_name}.pdf"
-        c = canvas.Canvas(filename, pagesize=landscape(A4))
-        
-        c.setFont("Helvetica-Bold", 16)
-        c.drawString(2*cm, 20*cm, f"Emploi du Temps - {class_name}")
-        
-        grid = {day: {slot: '' for slot in TIMESLOTS[day]} for day in DAYS}
-        for day, slot, subject, teacher in schedule:
-            grid[day][slot] = f"{subject} ({teacher})"
-        
-        y_start = 18*cm
-        col_width = 4*cm
-        row_height = 1.2*cm
-        
-        c.setFont("Helvetica-Bold", 10)
-        for i, day in enumerate(DAYS):
-            c.drawString(2*cm + (i+1)*col_width, y_start, day)
-        
-        c.setFont("Helvetica", 8)
-        max_slots = max(len(TIMESLOTS[day]) for day in DAYS)
-        for row in range(max_slots):
-            y = y_start - (row+1)*row_height
-            if row < len(TIMESLOTS['Lundi']):
-                c.drawString(0.5*cm, y, TIMESLOTS['Lundi'][row])
-            
-            for col, day in enumerate(DAYS):
-                if row < len(TIMESLOTS[day]):
-                    slot = TIMESLOTS[day][row]
-                    text = grid[day][slot]
-                    c.drawString(2*cm + (col+1)*col_width, y, text[:25])
-        
-        c.save()
-        QMessageBox.information(self, 'Succès', f'PDF exporté: {filename}')
     
     def convert_excel(self):
         excel_file, _ = QFileDialog.getOpenFileName(self, 'Sélectionner fichier Excel', '', 
