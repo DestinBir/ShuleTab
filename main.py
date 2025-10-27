@@ -188,7 +188,7 @@ class ScheduleGenerator:
     def __init__(
         self,
         db: Any,
-        time_limit_seconds: int = 3000,
+        time_limit_seconds: int = 120,
         gap_weight: int = 100,
         balance_weight: int = 1,
         num_workers: int = 8,
