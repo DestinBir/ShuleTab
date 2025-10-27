@@ -523,7 +523,7 @@ class PDFExporter:
         
         # Créer mapping teacher_name -> teacher_id
         teachers = self.db.get_teachers()
-        teacher_name_to_id = {name: tid for tid, name in teachers}
+        teacher_name_to_id = {name: id for id, name in teachers}
         
         # Organiser les données
         grid = {}
@@ -534,7 +534,7 @@ class PDFExporter:
         # Dessiner le tableau
         x_start = 1*cm
         y_start = 17*cm
-        col_width = 4.2*cm
+        col_width = 3.5*cm
         row_height = 0.8*cm
         
         # En-têtes jours
@@ -626,12 +626,12 @@ class PDFExporter:
         # En-têtes classes
         c.setFont("Helvetica-Bold", 9)
         c.rect(x_start, y_start, col_width, row_height)
-        c.drawString(x_start + 0.2*cm, y_start + 0.25*cm, "Horaire")
+        c.drawString(x_start + 0.2*cm, y_start + 0.17*cm, "Horaire")
         
         for i, (class_id, class_name) in enumerate(classes):
             x = x_start + (i + 1) * col_width
             c.rect(x, y_start, col_width, row_height)
-            c.drawString(x + 0.8*cm, y_start + 0.25*cm, class_name)
+            c.drawString(x + 0.8*cm, y_start + 0.17*cm, class_name)
         
         # Lignes de créneaux avec pauses
         y = y_start - row_height
@@ -650,7 +650,7 @@ class PDFExporter:
                 c.rect(x_start, y, col_width * (len(classes) + 1), row_height, fill=1)
                 c.setFillColorRGB(0, 0, 0)
                 c.setFont("Helvetica-Bold", 9)
-                c.drawString(x_start + 6*cm, y + 0.25*cm, "PAUSE")
+                c.drawString(x_start + 6*cm, y + 0.17*cm, "PAUSE")
                 y -= row_height
                 c.setFont("Helvetica", 8)
                 slot_index += 1
@@ -665,7 +665,7 @@ class PDFExporter:
             
             # Horaire
             c.rect(x_start, y, col_width, row_height)
-            c.drawString(x_start + 0.2*cm, y + 0.25*cm, slot)
+            c.drawString(x_start + 0.2*cm, y + 0.17*cm, slot)
             
             # Cours par classe
             for i, (class_id, class_name) in enumerate(classes):
@@ -677,7 +677,7 @@ class PDFExporter:
                     # Ajuster taille si texte trop long
                     if len(content) > 12:
                         c.setFont("Helvetica", 7)
-                    c.drawString(x + 0.2*cm, y + 0.25*cm, content)
+                    c.drawString(x + 0.2*cm, y + 0.17*cm, content)
                     if len(content) > 12:
                         c.setFont("Helvetica", 8)
             
