@@ -386,6 +386,27 @@ class PDFExporter:
             'Vendredi': [3, 5],
             'Samedi': [3]
         }
+
+    def export_all_pdfs(self):
+        """Exporte tous les PDFs"""
+        exporter = PDFExporter(self.db)
+
+        messages = []
+
+        # PDF classes
+        success, msg = exporter.export_class_schedules("emplois_temps_classes.pdf")
+        messages.append(msg)
+
+        # PDF enseignants
+        success, msg = exporter.export_teacher_summary("charge_enseignants.pdf")
+        messages.append(msg)
+
+        # PDF général
+        success, msg = exporter.export_master_schedule("emploi_temps_general.pdf")
+        messages.append(msg)
+
+        QMessageBox.information(self, 'Exportation', '\n'.join(messages))
+
     
     def export_class_schedules(self, filename="emplois_temps_classes.pdf"):
         """Exporte un PDF avec un tableau par classe (1 page par classe)"""
@@ -794,11 +815,11 @@ class ShuleTabApp(QMainWindow):
         btn_layout.addWidget(view_btn)
         
         pdf_btn = QPushButton('Exporter PDF (Classe)')
-        pdf_btn.clicked.connect(self.export_pdf)
+        pdf_btn.clicked.connect(self.exporter.export_pdf)
         btn_layout.addWidget(pdf_btn)
         
         pdf_all_btn = QPushButton('Exporter Tous les PDFs')
-        pdf_all_btn.clicked.connect(self.export_all_pdfs)
+        pdf_all_btn.clicked.connect(self.exporter.export_all_pdfs)
         btn_layout.addWidget(pdf_all_btn)
         
         layout.addLayout(btn_layout)
@@ -893,26 +914,6 @@ class ShuleTabApp(QMainWindow):
         else:
             QMessageBox.warning(self, 'Erreur', message)
     
-    def export_all_pdfs(self):
-        """Exporte tous les PDFs"""
-        exporter = PDFExporter(self.db)
-
-        messages = []
-
-        # PDF classes
-        success, msg = exporter.export_class_schedules("emplois_temps_classes.pdf")
-        messages.append(msg)
-
-        # PDF enseignants
-        success, msg = exporter.export_teacher_summary("charge_enseignants.pdf")
-        messages.append(msg)
-
-        # PDF général
-        success, msg = exporter.export_master_schedule("emploi_temps_general.pdf")
-        messages.append(msg)
-
-        QMessageBox.information(self, 'Exportation', '\n'.join(messages))
-
     def view_schedule(self):
         class_id = self.class_schedule_combo.currentData()
         if not class_id:
