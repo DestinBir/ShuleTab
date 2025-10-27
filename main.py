@@ -425,7 +425,7 @@ class ScheduleGenerator:
             status = solver.Solve(model)
             logger.info(f"Status: {solver.StatusName(status)}")
 
-            if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            if status in (cp_model.OPTIMAL):
                 self.db.clear_schedules()
                 saved_count = 0
                 for subject in subjects:
