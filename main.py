@@ -312,9 +312,9 @@ class ScheduleGenerator:
                     day_slots = [s for d, s in subject_placed[subject_id] if d == day_idx]
                     if slot_idx - 1 in day_slots or slot_idx + 1 in day_slots:
                         continue
-                    
-                    # Limiter à 3h par jour
-                    if len(day_slots) >= 3:
+
+                    # Limiter à 5h par jour
+                    if len(day_slots) >= 5:
                         continue
                 
                 # Placer le cours
