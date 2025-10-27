@@ -172,13 +172,16 @@ class Database:
                     cursor.execute('SELECT id FROM teachers WHERE name = ?', (teacher_name,))
                     teacher_id = cursor.fetchone()[0]
 
-                    # Handle multiple classes
+                    # Handle multiple classes (fusionnées)
                     class_names = [c.strip() for c in classes_str.split(',')]
+                    
+                    # Pour chaque classe listée, créer une entrée avec le flag is_merged
                     for class_name in class_names:
                         cursor.execute('INSERT OR IGNORE INTO classes (name) VALUES (?)', (class_name,))
                         cursor.execute('SELECT id FROM classes WHERE name = ?', (class_name,))
                         class_id = cursor.fetchone()[0]
 
+                        # Si is_merged=1, toutes les classes du groupe partagent le même cours
                         cursor.execute('''INSERT INTO subjects (name, teacher_id, class_id, hours_per_week, is_merged)
                                           VALUES (?, ?, ?, ?, ?)''',
                                        (subject_name, teacher_id, class_id, hours, is_merged))
@@ -187,9 +190,7 @@ class Database:
                 self.reset_autoincrement()
                 return True, "Importation réussie"
         except Exception as e:
-            return False, f"Erreur d'importation: {str(e)}"
-
-    def excel_to_csv(self, excel_file, csv_file):
+            return False, f"Erreur d'importation: {str(e)}"def excel_to_csv(self, excel_file, csv_file):
         """Convert Excel to CSV"""
         try:
             df = pd.read_excel(excel_file)
