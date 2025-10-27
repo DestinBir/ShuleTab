@@ -213,6 +213,43 @@ class ScheduleGenerator:
         self.TIMESLOTS = TIMESLOTS
         self.max_attempts = max_attempts
 
+    def _build_merged_groups(self, subjects):
+        """Construit les groupes de matières fusionnées avec la liste complète des classes"""
+        merged_groups = {}  # {group_id: {'subject_ids': [...], 'classes': [...], 'key': (name, teacher)}}
+        merged_key_to_gid = {}
+        next_gid = 0
+
+        for subject in subjects:
+            subject_id, name, teacher, class_name, hours, is_merged = subject
+            if is_merged:
+                # Clé unique basée sur nom du cours et enseignant
+                key = (name, teacher)
+                if key not in merged_key_to_gid:
+                    merged_key_to_gid[key] = next_gid
+                    merged_groups[next_gid] = {
+                        'subject_ids': [],
+                        'classes': [],
+                        'key': key,
+                        'hours': hours
+                    }
+                    next_gid += 1
+                gid = merged_key_to_gid[key]
+                merged_groups[gid]['subject_ids'].append(subject_id)
+                merged_groups[gid]['classes'].append(class_name)
+
+        # Créer mapping subject_id -> group_id
+        sid_to_gid = {}
+        for gid, group_info in merged_groups.items():
+            for sid in group_info['subject_ids']:
+                sid_to_gid[sid] = gid
+
+        logger.info(f"Groupes fusionnés créés: {len(merged_groups)} groupes")
+        for gid, group_info in merged_groups.items():
+            logger.info(f"  Groupe {gid}: {group_info['key']} - Classes: {group_info['classes']} - IDs: {group_info['subject_ids']}")
+
+        return sid_to_gid, merged_groups
+
+    
     def _try_generate_schedule(self, subjects, all_slots, merged_groups_map):
         """Génère l'emploi du temps en 2 phases : fusionnés → non fusionnés"""
         schedule = []
@@ -299,7 +336,7 @@ class ScheduleGenerator:
                 teacher_busy.setdefault((day_idx, slot_idx), []).append(teacher)
 
             if len(placed_slots) < needed_hours:
-                logger.warning(f"⚠️ Groupe {gid} ({group_info['key']}): {len(placed_slots)}/{needed_hours} heures")
+                logger.warning(f"Groupe {gid} ({group_info['key']}): {len(placed_slots)}/{needed_hours} heures")
                 # Enregistrer les cours manquants
                 for cls in all_classes:
                     missing_courses.append({
@@ -324,7 +361,7 @@ class ScheduleGenerator:
 
         logger.info(f"✅ Emploi du temps: {len(schedule)} créneaux placés")
         if missing_courses:
-            logger.warning(f"⚠️ {len(missing_courses)} cours incomplets")
+            logger.warning(f"{len(missing_courses)} cours incomplets")
 
         return schedule, missing_courses
 
@@ -395,7 +432,7 @@ class ScheduleGenerator:
             logger.info(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
 
             if total_hours > total_slots * 0.8:
-                logger.warning("⚠️ Emploi du temps très chargé (risque de conflit)")
+                logger.warning("Emploi du temps très chargé (risque de conflit)")
 
             # Créer tous les créneaux
             all_slots = [
@@ -426,7 +463,7 @@ class ScheduleGenerator:
                     self.db.clear_schedules()
                     for (subject_id, day, slot) in schedule:
                         self.db.save_schedule(subject_id, day, slot)
-                    logger.info(f"✅ Emploi du temps COMPLET généré (tentative {attempt + 1})")
+                    logger.info(f"Emploi du temps COMPLET généré (tentative {attempt + 1})")
                     return True, f"Emploi du temps généré avec succès (tentative {attempt + 1})"
 
                 # Garder le meilleur résultat
@@ -434,7 +471,7 @@ class ScheduleGenerator:
                     min_missing_count = missing_count
                     best_schedule = schedule
                     best_missing = missing_courses
-                    logger.info(f"📊 Meilleur résultat: {missing_count} cours incomplets (tentative {attempt + 1})")
+                    logger.info(f"Meilleur résultat: {missing_count} cours incomplets (tentative {attempt + 1})")
 
                 if attempt % 100 == 0 and attempt > 0:
                     logger.info(f"Tentative {attempt}/{self.max_attempts}... Meilleur: {min_missing_count} manquants")
@@ -446,7 +483,7 @@ class ScheduleGenerator:
                     self.db.save_schedule(subject_id, day, slot)
 
                 # Créer le message détaillé des cours manquants
-                message = f"⚠️ Emploi du temps PARTIEL généré\n\n"
+                message = f"Emploi du temps PARTIEL généré\n\n"
                 message += f"✅ {len(best_schedule)} cours placés\n"
                 message += f"❌ {len(best_missing)} cours incomplets:\n\n"
 
