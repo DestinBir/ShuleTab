@@ -373,11 +373,11 @@ class PDFExporter:
         
         # Définir les pauses
         self.BREAKS = {
-            'Lundi': [3, 5],  # Après 3ème et 5ème créneau
-            'Mardi': [3, 5],
+            'Lundi': [3, 6],  # Après 3ème et 5ème créneau
+            'Mardi': [3, 6],
             'Mercredi': [3],
-            'Jeudi': [3, 5],
-            'Vendredi': [3, 5],
+            'Jeudi': [3, 6],
+            'Vendredi': [3, 6],
             'Samedi': [3]
         }
 
