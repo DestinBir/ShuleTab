@@ -13,6 +13,7 @@ from reportlab.lib.units import cm
 import pandas as pd
 from typing import Any, Dict, List, Tuple
 import logging
+import random
 
 logger = logging.getLogger(__name__)
 # Configure default logging si l'appelant ne l'a pas fait
@@ -176,276 +177,180 @@ class Database:
             return False, f"Erreur de conversion: {str(e)}"
 
 
+import random
+from typing import Any, Dict, List, Tuple
+
 class ScheduleGenerator:
     """
-    Générateur d'emploi du temps optimisé avec OR-Tools CP-SAT.
-    Version progressive qui assouplit les contraintes si INFEASIBLE
+    Générateur d'emploi du temps avec algorithme glouton simple
     """
 
-    def __init__(
-        self,
-        db: Any,
-        time_limit_seconds: int = 120,
-        gap_weight: int = 100,
-        balance_weight: int = 1,
-        num_workers: int = 8,
-    ):
+    def __init__(self, db: Any, max_attempts: int = 1000):
         self.db = db
         self.DAYS = DAYS
         self.TIMESLOTS = TIMESLOTS
-        self.time_limit_seconds = time_limit_seconds
-        self.gap_weight = gap_weight
-        self.balance_weight = balance_weight
-        self.num_workers = num_workers
+        self.max_attempts = max_attempts
 
     def generate(self) -> Tuple[bool, str]:
-        """Génération progressive : essaie avec contraintes strictes, puis assouplit"""
-        
-        # Étape 1 : Contraintes strictes (pas de consécutifs)
-        logger.info("Tentative 1: Contraintes strictes")
-        success, message = self._generate_with_constraints(allow_consecutive=False, max_per_day=None)
-        if success:
-            return success, message + " (contraintes strictes)"
-        
-        # Étape 2 : Autoriser max 2 consécutifs
-        logger.info("Tentative 2: Max 2 heures consécutives")
-        success, message = self._generate_with_constraints(allow_consecutive=True, max_consecutive=2, max_per_day=None)
-        if success:
-            return success, message + " (max 2h consécutives)"
-        
-        # Étape 3 : Autoriser 3 consécutifs et limiter à 4h/jour
-        logger.info("Tentative 3: Max 3 heures consécutives, 4h/jour")
-        success, message = self._generate_with_constraints(allow_consecutive=True, max_consecutive=3, max_per_day=4)
-        if success:
-            return success, message + " (max 3h consécutives, 4h/jour)"
-        
-        # Étape 4 : Sans contraintes de consécutifs
-        logger.info("Tentative 4: Sans contrainte consécutifs")
-        success, message = self._generate_with_constraints(allow_consecutive=True, max_consecutive=None, max_per_day=5)
-        if success:
-            return success, message + " (assouplies)"
-        
-        return False, "Impossible de générer même avec contraintes assouplies"
-
-    def _generate_with_constraints(self, allow_consecutive=False, max_consecutive=None, max_per_day=None) -> Tuple[bool, str]:
         try:
+            logger.info("Début génération emploi du temps (algorithme simple)")
             subjects = self.db.get_subjects()
+            
             if not subjects:
                 return False, "Aucune matière définie"
 
             # Diagnostic
             total_hours = sum(s[4] for s in subjects)
             total_slots = sum(len(self.TIMESLOTS[d]) for d in self.DAYS)
-            logger.info(f"📊 Total heures demandées: {total_hours}, Total créneaux: {total_slots}")
+            logger.info(f"📊 Total heures: {total_hours}, Total créneaux: {total_slots}")
             
-            if total_hours > total_slots:
-                return False, f"Impossible: {total_hours}h demandées > {total_slots} créneaux disponibles"
+            if total_hours > total_slots * 0.8:  # Si > 80% des créneaux
+                logger.warning("⚠️ Emploi du temps très chargé, peut être difficile")
 
-            model = cp_model.CpModel()
-            slot_counts = [len(self.TIMESLOTS[d]) for d in self.DAYS]
-            subject_map = {s[0]: s for s in subjects}
+            # Construire liste des créneaux disponibles
+            all_slots = []
+            for day_idx, day in enumerate(self.DAYS):
+                for slot_idx, slot in enumerate(self.TIMESLOTS[day]):
+                    all_slots.append((day_idx, day, slot_idx, slot))
 
-            # Construire groupes fusionnés
-            merged_groups: Dict[int, List[int]] = {}
-            merged_key_to_gid: Dict[Tuple[str, str], int] = {}
-            next_gid = 0
-            for subject in subjects:
-                subject_id, name, teacher, class_name, hours, is_merged = subject
-                if is_merged:
-                    key = (name, teacher)
-                    if key not in merged_key_to_gid:
-                        merged_key_to_gid[key] = next_gid
-                        merged_groups[next_gid] = []
-                        next_gid += 1
-                    merged_groups[merged_key_to_gid[key]].append(subject_id)
-
-            # Variables schedule
-            schedule: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
-            for subj in subjects:
-                sid = subj[0]
-                for d_idx, day in enumerate(self.DAYS):
-                    for t_idx in range(len(self.TIMESLOTS[day])):
-                        schedule[(sid, d_idx, t_idx)] = model.NewBoolVar(f"s_s{sid}_d{d_idx}_t{t_idx}")
-
-            # Variables groupe fusionné
-            group_var: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
-            for gid, sids in merged_groups.items():
-                for d_idx, day in enumerate(self.DAYS):
-                    for t_idx in range(len(self.TIMESLOTS[day])):
-                        group_var[(gid, d_idx, t_idx)] = model.NewBoolVar(f"g_g{gid}_d{d_idx}_t{t_idx}")
-
-            # Map subject -> gid
-            sid_to_gid: Dict[int, int] = {}
-            for gid, sids in merged_groups.items():
-                for sid in sids:
-                    sid_to_gid[sid] = gid
-
-            # Contrainte 1 : heures exactes par semaine
-            for subject in subjects:
-                sid, name, teacher, class_name, hours, is_merged = subject
-                vars_week = []
-                for d_idx, day in enumerate(self.DAYS):
-                    for t_idx in range(len(self.TIMESLOTS[day])):
-                        if sid in sid_to_gid:
-                            gid = sid_to_gid[sid]
-                            vars_week.append(group_var[(gid, d_idx, t_idx)])
-                        else:
-                            vars_week.append(schedule[(sid, d_idx, t_idx)])
-                model.Add(sum(vars_week) == hours)
-
-            # Lier schedule fusionné
-            for gid, sids in merged_groups.items():
-                for sid in sids:
-                    for d_idx, day in enumerate(self.DAYS):
-                        for t_idx in range(len(self.TIMESLOTS[day])):
-                            model.Add(schedule[(sid, d_idx, t_idx)] == group_var[(gid, d_idx, t_idx)])
-
-            # Contrainte 2 : enseignant unique par créneau
-            teachers_subjects: Dict[str, List[int]] = {}
-            for subject in subjects:
-                teacher = subject[2]
-                teachers_subjects.setdefault(teacher, []).append(subject[0])
-
-            for teacher, subj_ids in teachers_subjects.items():
-                for d_idx, day in enumerate(self.DAYS):
-                    for t_idx in range(len(self.TIMESLOTS[day])):
-                        model.Add(sum(schedule[(sid, d_idx, t_idx)] for sid in subj_ids) <= 1)
-
-            # Préparer sujets par classe
-            classes_subjects: Dict[str, List[int]] = {}
-            for subject in subjects:
-                sid, name, teacher, class_name, hours, is_merged = subject
-                classes_subjects.setdefault(class_name, []).append(sid)
-
-            # Classes par groupe fusionné
-            group_classes: Dict[int, List[str]] = {}
-            for gid, sids in merged_groups.items():
-                cls = {subject_map[sid][3] for sid in sids}
-                group_classes[gid] = list(cls)
-
-            # Contrainte 3 : classe unique par créneau
-            occupancy: Dict[Tuple[str, int, int], cp_model.IntVar] = {}
-            for class_name, subj_ids in classes_subjects.items():
-                for d_idx, day in enumerate(self.DAYS):
-                    for t_idx in range(len(self.TIMESLOTS[day])):
-                        occ = model.NewIntVar(0, 1, f"occ_{class_name}_d{d_idx}_t{t_idx}")
-                        non_merged = [sid for sid in subj_ids if sid not in sid_to_gid]
-                        non_merged_sum = sum(schedule[(sid, d_idx, t_idx)] for sid in non_merged) if non_merged else 0
-                        
-                        groups_for_class = [gid for gid, classes in group_classes.items() if class_name in classes]
-                        group_sum = sum(group_var[(gid, d_idx, t_idx)] for gid in groups_for_class) if groups_for_class else 0
-                        
-                        model.Add(occ == non_merged_sum + group_sum)
-                        model.Add(occ <= 1)
-                        occupancy[(class_name, d_idx, t_idx)] = occ
-
-            # Contrainte optionnelle : max heures/jour
-            if max_per_day:
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        daily_sum = sum(schedule[(sid, d_idx, t_idx)] for t_idx in range(len(self.TIMESLOTS[day])))
-                        model.Add(daily_sum <= max_per_day)
-
-            # Contrainte optionnelle : limiter consécutifs
-            if not allow_consecutive:
-                # Pas de consécutifs du tout
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        slots_count = len(self.TIMESLOTS[day])
-                        for t_idx in range(slots_count - 1):
-                            model.Add(schedule[(sid, d_idx, t_idx)] + schedule[(sid, d_idx, t_idx + 1)] <= 1)
-            elif max_consecutive:
-                # Limiter nombre de consécutifs
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        slots_count = len(self.TIMESLOTS[day])
-                        for t_idx in range(slots_count - max_consecutive):
-                            consecutive_sum = sum(schedule[(sid, d_idx, t_idx + i)] for i in range(max_consecutive + 1))
-                            model.Add(consecutive_sum <= max_consecutive)
-
-            # Objectif : minimiser gaps
-            gap_penalties: List[cp_model.IntVar] = []
-            for class_name, subj_ids in classes_subjects.items():
-                for d_idx, day in enumerate(self.DAYS):
-                    slots_count = len(self.TIMESLOTS[day])
-                    for t_idx in range(slots_count - 1):
-                        occ_curr = occupancy[(class_name, d_idx, t_idx)]
-                        occ_next = occupancy[(class_name, d_idx, t_idx + 1)]
-
-                        curr_empty = model.NewBoolVar(f"empty_{class_name}_d{d_idx}_t{t_idx}")
-                        next_full = model.NewBoolVar(f"full_{class_name}_d{d_idx}_t{t_idx+1}")
-
-                        model.Add(occ_curr == 0).OnlyEnforceIf(curr_empty)
-                        model.Add(occ_curr == 1).OnlyEnforceIf(curr_empty.Not())
-                        model.Add(occ_next == 1).OnlyEnforceIf(next_full)
-                        model.Add(occ_next == 0).OnlyEnforceIf(next_full.Not())
-
-                        penalty = model.NewBoolVar(f"gap_pen_{class_name}_d{d_idx}_t{t_idx}")
-                        model.Add(penalty <= curr_empty)
-                        model.Add(penalty <= next_full)
-                        model.Add(penalty >= curr_empty + next_full - 1)
-                        gap_penalties.append(penalty)
-
-            # Équilibrage journalier
-            balance_penalties: List[cp_model.IntVar] = []
-            for class_name, subj_ids in classes_subjects.items():
-                daily_totals: List[cp_model.IntVar] = []
-                for d_idx, day in enumerate(self.DAYS):
-                    total = model.NewIntVar(0, len(self.TIMESLOTS[day]), f"daily_{class_name}_d{d_idx}")
-                    model.Add(total == sum(occupancy[(class_name, d_idx, t_idx)] for t_idx in range(len(self.TIMESLOTS[day]))))
-                    daily_totals.append(total)
-
-                for i in range(len(daily_totals) - 1):
-                    upper = max(len(self.TIMESLOTS[self.DAYS[i]]), len(self.TIMESLOTS[self.DAYS[i+1]]))
-                    diff = model.NewIntVar(-upper, upper, f"diff_{class_name}_{i}")
-                    model.Add(diff == daily_totals[i] - daily_totals[i + 1])
-                    abs_diff = model.NewIntVar(0, upper, f"absdiff_{class_name}_{i}")
-                    model.AddAbsEquality(abs_diff, diff)
-                    balance_penalties.append(abs_diff)
-
-            # Objectif
-            objective_terms = []
-            if gap_penalties:
-                objective_terms.append(self.gap_weight * sum(gap_penalties))
-            if balance_penalties:
-                objective_terms.append(self.balance_weight * sum(balance_penalties))
+            # Grouper les matières fusionnées
+            merged_groups = self._build_merged_groups(subjects)
             
-            if objective_terms:
-                model.Minimize(sum(objective_terms))
+            # Trier les matières par nombre d'heures (décroissant)
+            subjects_sorted = sorted(subjects, key=lambda x: x[4], reverse=True)
 
-            # Solve
-            solver = cp_model.CpSolver()
-            solver.parameters.max_time_in_seconds = self.time_limit_seconds
-            solver.parameters.num_search_workers = self.num_workers
-
-            logger.info(f"Solveur lancé (contraintes: consecutive={allow_consecutive}, max_consecutive={max_consecutive}, max_per_day={max_per_day})")
-            status = solver.Solve(model)
-            logger.info(f"Status: {solver.StatusName(status)}")
-
-            if status in (cp_model.OPTIMAL):
-                self.db.clear_schedules()
-                saved_count = 0
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        for t_idx in range(len(self.TIMESLOTS[day])):
-                            if solver.Value(schedule[(sid, d_idx, t_idx)]) == 1:
-                                self.db.save_schedule(sid, day, self.TIMESLOTS[day][t_idx])
-                                saved_count += 1
+            # Tentatives avec randomisation
+            for attempt in range(self.max_attempts):
+                schedule = self._try_generate_schedule(subjects_sorted, all_slots, merged_groups)
                 
-                logger.info(f"✅ {saved_count} créneaux sauvegardés")
-                msg = "Emploi du temps optimal" if status == cp_model.OPTIMAL else "Emploi du temps satisfaisant"
-                return True, msg
-            else:
-                return False, f"Status: {solver.StatusName(status)}"
+                if schedule:
+                    # Sauvegarder
+                    self.db.clear_schedules()
+                    for (subject_id, day, slot) in schedule:
+                        self.db.save_schedule(subject_id, day, slot)
+                    
+                    logger.info(f"✅ Solution trouvée (tentative {attempt + 1}/{self.max_attempts})")
+                    return True, f"Emploi du temps généré (tentative {attempt + 1})"
+                
+                if attempt % 100 == 0 and attempt > 0:
+                    logger.info(f"Tentative {attempt}/{self.max_attempts}...")
+
+            return False, f"Aucune solution trouvée après {self.max_attempts} tentatives"
 
         except Exception as e:
             logger.exception(f"Exception: {e}")
             return False, f"Erreur: {e}"
+
+    def _build_merged_groups(self, subjects):
+        """Construit les groupes de matières fusionnées"""
+        merged_groups = {}
+        merged_key_to_gid = {}
+        next_gid = 0
         
+        for subject in subjects:
+            subject_id, name, teacher, class_name, hours, is_merged = subject
+            if is_merged:
+                key = (name, teacher)
+                if key not in merged_key_to_gid:
+                    merged_key_to_gid[key] = next_gid
+                    merged_groups[next_gid] = []
+                    next_gid += 1
+                merged_groups[merged_key_to_gid[key]].append(subject_id)
+        
+        # Map subject_id -> group_id
+        sid_to_gid = {}
+        for gid, sids in merged_groups.items():
+            for sid in sids:
+                sid_to_gid[sid] = gid
+        
+        return sid_to_gid
+
+    def _try_generate_schedule(self, subjects, all_slots, merged_groups):
+        """Tente de générer un emploi du temps"""
+        schedule = []
+        
+        # Occupation par enseignant et classe
+        teacher_busy = {}  # {(day_idx, slot_idx): [teacher_names]}
+        class_busy = {}    # {(day_idx, slot_idx): [class_names]}
+        subject_placed = {}  # {subject_id: [(day_idx, slot_idx)]}
+        group_placed = {}  # {group_id: [(day_idx, slot_idx)]}
+        
+        # Randomiser l'ordre des créneaux
+        slots_shuffled = all_slots.copy()
+        random.shuffle(slots_shuffled)
+        
+        for subject in subjects:
+            subject_id, name, teacher, class_name, hours, is_merged = subject
+            
+            # Vérifier si fusionné
+            if subject_id in merged_groups:
+                group_id = merged_groups[subject_id]
+                if group_id in group_placed:
+                    # Déjà placé par un autre sujet du groupe
+                    for day_idx, slot_idx in group_placed[group_id]:
+                        day = self.DAYS[day_idx]
+                        slot = self.TIMESLOTS[day][slot_idx]
+                        schedule.append((subject_id, day, slot))
+                    continue
+            
+            placed_count = 0
+            tried_slots = []
+            
+            for day_idx, day, slot_idx, slot in slots_shuffled:
+                if placed_count >= hours:
+                    break
+                
+                # Vérifier disponibilité enseignant
+                if (day_idx, slot_idx) in teacher_busy:
+                    if teacher in teacher_busy[(day_idx, slot_idx)]:
+                        continue
+                
+                # Vérifier disponibilité classe
+                if (day_idx, slot_idx) in class_busy:
+                    if class_name in class_busy[(day_idx, slot_idx)]:
+                        continue
+                
+                # Vérifier pas de consécutifs pour ce sujet ce jour
+                if subject_id in subject_placed:
+                    day_slots = [s for d, s in subject_placed[subject_id] if d == day_idx]
+                    if slot_idx - 1 in day_slots or slot_idx + 1 in day_slots:
+                        continue
+                    
+                    # Limiter à 3h par jour
+                    if len(day_slots) >= 3:
+                        continue
+                
+                # Placer le cours
+                schedule.append((subject_id, day, slot))
+                
+                # Marquer occupé
+                if (day_idx, slot_idx) not in teacher_busy:
+                    teacher_busy[(day_idx, slot_idx)] = []
+                teacher_busy[(day_idx, slot_idx)].append(teacher)
+                
+                if (day_idx, slot_idx) not in class_busy:
+                    class_busy[(day_idx, slot_idx)] = []
+                class_busy[(day_idx, slot_idx)].append(class_name)
+                
+                if subject_id not in subject_placed:
+                    subject_placed[subject_id] = []
+                subject_placed[subject_id].append((day_idx, slot_idx))
+                
+                # Si fusionné, enregistrer pour le groupe
+                if subject_id in merged_groups:
+                    group_id = merged_groups[subject_id]
+                    if group_id not in group_placed:
+                        group_placed[group_id] = []
+                    group_placed[group_id].append((day_idx, slot_idx))
+                
+                placed_count += 1
+            
+            # Vérifier si toutes les heures ont été placées
+            if placed_count < hours:
+                return None  # Échec pour ce sujet
+        
+        return schedule
+            
 
 class ShuleTabApp(QMainWindow):
     def __init__(self):
