@@ -393,19 +393,19 @@ class PDFExporter:
     def export_all_pdfs(self):
         """Exporte tous les PDFs"""
         messages = []
-    
+
         # PDF classes
         success, msg = self.export_class_schedules("emplois_temps_classes.pdf")
         messages.append(msg)
-    
+
         # PDF enseignants
         success, msg = self.export_teacher_summary("charge_enseignants.pdf")
         messages.append(msg)
-    
+
         # Excel général (au lieu de PDF)
         success, msg = self.export_master_schedule("emploi_temps_general.xlsx")
         messages.append(msg)
-    
+
         logger.info('Exportation', '\n'.join(messages))
 
     
@@ -481,38 +481,121 @@ class PDFExporter:
         except Exception as e:
             return False, f"Erreur export enseignants: {e}"
     
-    def export_master_schedule(self, filename="emploi_temps_general.pdf"):
-        """Exporte un PDF avec toutes les classes en colonnes, matières en lignes par jour"""
+    def export_master_schedule(self, filename="emploi_temps_general.xlsx"):
+        """Exporte un fichier Excel avec toutes les classes sur une feuille et la liste des enseignants"""
         try:
-            c = canvas.Canvas(filename, pagesize=landscape(A4))
-            
             classes = self.db.get_classes()
-            subjects = self.db.get_subjects()
-            
-            # Créer mapping teacher_name -> teacher_id
             teachers = self.db.get_teachers()
-            teacher_name_to_id = {name: tid for tid, name in teachers}
             
             # Récupérer tous les horaires
             cursor = self.db.conn.cursor()
             all_schedules = cursor.execute('''
-                SELECT sch.day, sch.timeslot, sub.name, sub.class_id, t.name, c.name
+                SELECT sch.day, sch.timeslot, sub.name, sub.class_id, t.id, c.name
                 FROM schedules sch
                 JOIN subjects sub ON sch.subject_id = sub.id
                 JOIN teachers t ON sub.teacher_id = t.id
                 JOIN classes c ON sub.class_id = c.id
             ''').fetchall()
             
-            # Organiser par jour
-            for day in self.DAYS:
-                self._draw_master_schedule_day(c, day, classes, all_schedules, teacher_name_to_id)
-                c.showPage()
+            # Organiser par jour, créneau et classe
+            grid = {}  # {(day, slot, class_name): "Matière(ID)"}
+            for day_name, slot, subject, class_id, teacher_id, class_name in all_schedules:
+                grid[(day_name, slot, class_name)] = f"{subject}({teacher_id})"
             
-            c.save()
-            return True, f"PDF général exporté: {filename}"
+            # Créer les données pour le DataFrame
+            class_names = [c[1] for c in classes]
+            data = []
+            
+            # Pour chaque jour
+            for day in self.DAYS:
+                slots = self.TIMESLOTS[day]
+                
+                # Pour chaque créneau du jour
+                for slot in slots:
+                    row = {
+                        'Jour': day,
+                        'Horaire': slot
+                    }
+                    
+                    # Pour chaque classe
+                    for class_name in class_names:
+                        row[class_name] = grid.get((day, slot, class_name), '')
+                    
+                    data.append(row)
+                
+                # Ajouter une ligne vide entre les jours
+                empty_row = {'Jour': '', 'Horaire': ''}
+                for class_name in class_names:
+                    empty_row[class_name] = ''
+                data.append(empty_row)
+            
+            # Créer le DataFrame principal
+            df = pd.DataFrame(data)
+            
+            # Créer le DataFrame pour la liste des enseignants
+            teacher_data = []
+            teacher_data.append({'ID': 'ID', 'Enseignant': 'NOM'})  # En-tête
+            for teacher_id, teacher_name in teachers:
+                teacher_data.append({'ID': teacher_id, 'Enseignant': teacher_name})
+            
+            df_teachers = pd.DataFrame(teacher_data)
+            
+            # Écrire dans Excel
+            with pd.ExcelWriter(filename, engine='openpyxl') as writer:
+                df.to_excel(writer, sheet_name='Emploi du temps', index=False, startcol=0)
+                
+                # Calculer la position pour la liste des enseignants (après toutes les colonnes de classes)
+                start_col = len(class_names) + 3  # +3 pour Jour, Horaire et une colonne vide
+                
+                df_teachers.to_excel(writer, sheet_name='Emploi du temps', index=False, 
+                                   startrow=0, startcol=start_col, header=False)
+                
+                # Formater le fichier Excel
+                workbook = writer.book
+                worksheet = writer.sheets['Emploi du temps']
+                
+                # Ajuster la largeur des colonnes
+                for col in worksheet.columns:
+                    max_length = 0
+                    column = col[0].column_letter
+                    for cell in col:
+                        try:
+                            if len(str(cell.value)) > max_length:
+                                max_length = len(str(cell.value))
+                        except:
+                            pass
+                    adjusted_width = min(max_length + 2, 30)
+                    worksheet.column_dimensions[column].width = adjusted_width
+                
+                # Mettre en gras les en-têtes
+                from openpyxl.styles import Font, PatternFill, Alignment
+                
+                for cell in worksheet[1]:
+                    cell.font = Font(bold=True)
+                    cell.fill = PatternFill(start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
+                    cell.alignment = Alignment(horizontal='center', vertical='center')
+                
+                # Mettre en gras la colonne "Jour"
+                for row in worksheet.iter_rows(min_row=2, max_row=worksheet.max_row, min_col=1, max_col=1):
+                    for cell in row:
+                        if cell.value and cell.value in self.DAYS:
+                            cell.font = Font(bold=True)
+                
+                # Formater la section des enseignants
+                teacher_col_letter = worksheet.cell(row=1, column=start_col+1).column_letter
+                for row in range(1, len(teacher_data) + 1):
+                    worksheet.cell(row=row, column=start_col+1).font = Font(bold=True if row == 1 else False)
+                    worksheet.cell(row=row, column=start_col+2).font = Font(bold=True if row == 1 else False)
+                    if row == 1:
+                        worksheet.cell(row=row, column=start_col+1).fill = PatternFill(
+                            start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
+                        worksheet.cell(row=row, column=start_col+2).fill = PatternFill(
+                            start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
+            
+            return True, f"Excel général exporté: {filename}"
         except Exception as e:
             return False, f"Erreur export général: {e}"
-    
+
     def _draw_class_schedule(self, c, class_id, class_name):
         """Dessine l'emploi du temps d'une classe"""
         # Titre
