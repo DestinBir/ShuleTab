@@ -190,7 +190,9 @@ class Database:
                 self.reset_autoincrement()
                 return True, "Importation réussie"
         except Exception as e:
-            return False, f"Erreur d'importation: {str(e)}"def excel_to_csv(self, excel_file, csv_file):
+            return False, f"Erreur d'importation: {str(e)}"
+        
+    def excel_to_csv(self, excel_file, csv_file):
         """Convert Excel to CSV"""
         try:
             df = pd.read_excel(excel_file)
@@ -223,7 +225,7 @@ class ScheduleGenerator:
             logger.info(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
 
             if total_hours > total_slots * 0.8:
-                logger.warning("⚠️ Emploi du temps très chargé (risque de conflit)")
+                logger.warning("Emploi du temps très chargé (risque de conflit)")
 
             # Création de tous les créneaux possibles
             all_slots = [
@@ -246,7 +248,7 @@ class ScheduleGenerator:
                     self.db.clear_schedules()
                     for (subject_id, day, slot) in schedule:
                         self.db.save_schedule(subject_id, day, slot)
-                    logger.info(f"✅ Emploi du temps généré (tentative {attempt + 1})")
+                    logger.info(f"Emploi du temps généré (tentative {attempt + 1})")
                     return True, f"Emploi du temps généré avec succès (tentative {attempt + 1})"
 
                 if attempt % 100 == 0 and attempt > 0:
@@ -259,7 +261,7 @@ class ScheduleGenerator:
             return False, f"Erreur: {e}"
 
     def _build_merged_groups(self, subjects):
-        """Construit les groupes de matières fusionnées"""
+        """Construit les groupes de matières fusionnées avec gestion des IDs de matières"""
         merged_groups = {}
         merged_key_to_gid = {}
         next_gid = 0
@@ -267,6 +269,7 @@ class ScheduleGenerator:
         for subject in subjects:
             subject_id, name, teacher, class_name, hours, is_merged = subject
             if is_merged:
+                # Clé unique basée sur nom du cours et enseignant
                 key = (name, teacher)
                 if key not in merged_key_to_gid:
                     merged_key_to_gid[key] = next_gid
@@ -274,13 +277,18 @@ class ScheduleGenerator:
                     next_gid += 1
                 merged_groups[merged_key_to_gid[key]].append(subject_id)
 
+        # Créer mapping subject_id -> group_id
         sid_to_gid = {}
         for gid, sids in merged_groups.items():
             for sid in sids:
                 sid_to_gid[sid] = gid
 
-        return sid_to_gid
+        logger.info(f"Groupes fusionnés créés: {len(merged_groups)} groupes, {len(sid_to_gid)} matières fusionnées")
+        for gid, sids in merged_groups.items():
+            logger.info(f"  Groupe {gid}: matières {sids}")
 
+        return sid_to_gid
+    
     def _try_generate_schedule(self, subjects, all_slots, merged_groups):
         """Génère l'emploi du temps en 2 phases : fusionnés → non fusionnés"""
         schedule = []
