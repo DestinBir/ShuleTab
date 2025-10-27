@@ -207,146 +207,150 @@ class ScheduleGenerator:
     Générateur d'emploi du temps avec priorité aux cours fusionnés (parallèles)
     """
 
-    def __init__(self, db: Any, max_attempts: int = 1000):
+    def __init__(self, db: Any, max_attempts: int = 5000):
         self.db = db
         self.DAYS = DAYS
         self.TIMESLOTS = TIMESLOTS
         self.max_attempts = max_attempts
 
-    def generate(self) -> Tuple[bool, str]:
-        try:
-            logger.info("Début de la génération (priorité aux cours fusionnés)")
-            subjects = self.db.get_subjects()
-            if not subjects:
-                return False, "Aucune matière définie"
-
-            total_hours = sum(s[4] for s in subjects)
-            total_slots = sum(len(self.TIMESLOTS[d]) for d in self.DAYS)
-            logger.info(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
-
-            if total_hours > total_slots * 0.8:
-                logger.warning("Emploi du temps très chargé (risque de conflit)")
-
-            # Création de tous les créneaux possibles
-            all_slots = [
-                (day_idx, day, slot_idx, slot)
-                for day_idx, day in enumerate(self.DAYS)
-                for slot_idx, slot in enumerate(self.TIMESLOTS[day])
-            ]
-
-            # Construire groupes fusionnés
-            merged_groups = self._build_merged_groups(subjects)
-
-            # Trier : fusionnés d'abord, puis par nombre d'heures décroissant
-            subjects_sorted = sorted(
-                subjects, key=lambda s: (not s[5], -s[4])
-            )
-
-            for attempt in range(self.max_attempts):
-                schedule = self._try_generate_schedule(subjects_sorted, all_slots, merged_groups)
-                if schedule:
-                    self.db.clear_schedules()
-                    for (subject_id, day, slot) in schedule:
-                        self.db.save_schedule(subject_id, day, slot)
-                    logger.info(f"Emploi du temps généré (tentative {attempt + 1})")
-                    return True, f"Emploi du temps généré avec succès (tentative {attempt + 1})"
-
-                if attempt % 100 == 0 and attempt > 0:
-                    logger.info(f"Tentative {attempt}/{self.max_attempts} sans succès...")
-
-            return False, "Aucune solution trouvée après toutes les tentatives"
-
-        except Exception as e:
-            logger.exception(f"Erreur: {e}")
-            return False, f"Erreur: {e}"
-
-    def _build_merged_groups(self, subjects):
-        """Construit les groupes de matières fusionnées avec gestion des IDs de matières"""
-        merged_groups = {}
-        merged_key_to_gid = {}
-        next_gid = 0
-
-        for subject in subjects:
-            subject_id, name, teacher, class_name, hours, is_merged = subject
-            if is_merged:
-                # Clé unique basée sur nom du cours et enseignant
-                key = (name, teacher)
-                if key not in merged_key_to_gid:
-                    merged_key_to_gid[key] = next_gid
-                    merged_groups[next_gid] = []
-                    next_gid += 1
-                merged_groups[merged_key_to_gid[key]].append(subject_id)
-
-        # Créer mapping subject_id -> group_id
-        sid_to_gid = {}
-        for gid, sids in merged_groups.items():
-            for sid in sids:
-                sid_to_gid[sid] = gid
-
-        logger.info(f"Groupes fusionnés créés: {len(merged_groups)} groupes, {len(sid_to_gid)} matières fusionnées")
-        for gid, sids in merged_groups.items():
-            logger.info(f"  Groupe {gid}: matières {sids}")
-
-        return sid_to_gid
-    
-    def _try_generate_schedule(self, subjects, all_slots, merged_groups):
+    def _try_generate_schedule(self, subjects, all_slots, merged_groups_map):
         """Génère l'emploi du temps en 2 phases : fusionnés → non fusionnés"""
         schedule = []
         teacher_busy = {}
         class_busy = {}
         subject_placed = {}
-        group_placed = {}
+        group_slots = {}
+        missing_courses = []  # Liste des cours incomplets
 
         slots_shuffled = all_slots.copy()
         random.shuffle(slots_shuffled)
 
-        # Phase 1️⃣ : placer d'abord les matières fusionnées
+        # Récupérer les informations complètes des groupes fusionnés
+        _, merged_groups_info = merged_groups_map
+
+        # Phase 1️⃣ : Placer les cours fusionnés
         merged_subjects = [s for s in subjects if s[5] == 1]
-        if merged_subjects:
-            ok = self._place_subjects(merged_subjects, schedule, slots_shuffled,
-                                      teacher_busy, class_busy, subject_placed, group_placed, merged_groups)
-            if not ok:
-                return None  # Échec → inutile de continuer
+        processed_groups = set()
 
-        # Phase 2️⃣ : placer les autres matières
-        normal_subjects = [s for s in subjects if s[5] == 0]
-        ok = self._place_subjects(normal_subjects, schedule, slots_shuffled,
-                                  teacher_busy, class_busy, subject_placed, group_placed, merged_groups)
-        if not ok:
-            return None
-
-        return schedule
-
-    def _place_subjects(self, subjects, schedule, slots_shuffled,
-                        teacher_busy, class_busy, subject_placed, group_placed, merged_groups):
-        """Sous-fonction générique pour placer les matières"""
-        for subject in subjects:
+        for subject in merged_subjects:
             subject_id, name, teacher, class_name, hours, is_merged = subject
-            placed_count = 0
 
-            # Si matière fusionnée déjà planifiée via le groupe
-            if subject_id in merged_groups:
-                gid = merged_groups[subject_id]
-                if gid in group_placed:
-                    for day_idx, slot_idx in group_placed[gid]:
+            if subject_id not in merged_groups_map[0]:
+                continue
+
+            gid = merged_groups_map[0][subject_id]
+
+            # Si ce groupe a déjà été traité, utiliser les mêmes créneaux
+            if gid in processed_groups:
+                if gid in group_slots:
+                    for day_idx, slot_idx in group_slots[gid]:
                         day = self.DAYS[day_idx]
                         slot = self.TIMESLOTS[day][slot_idx]
                         schedule.append((subject_id, day, slot))
+
+                        class_busy.setdefault((day_idx, slot_idx), []).append(class_name)
+                        subject_placed.setdefault(subject_id, []).append((day_idx, slot_idx))
+                continue
+            
+            # Nouveau groupe : trouver des créneaux
+            group_info = merged_groups_info[gid]
+            all_classes = group_info['classes']
+            all_subject_ids = group_info['subject_ids']
+            needed_hours = group_info['hours']
+
+            placed_slots = []
+
+            for day_idx, day, slot_idx, slot in slots_shuffled:
+                if len(placed_slots) >= needed_hours:
+                    break
+                
+                # Vérifier enseignant disponible
+                if (day_idx, slot_idx) in teacher_busy and teacher in teacher_busy[(day_idx, slot_idx)]:
                     continue
+                
+                # Vérifier TOUTES les classes disponibles
+                all_available = True
+                for cls in all_classes:
+                    if (day_idx, slot_idx) in class_busy and cls in class_busy[(day_idx, slot_idx)]:
+                        all_available = False
+                        break
+                    
+                if not all_available:
+                    continue
+                
+                # Vérifier pas de cours consécutifs
+                if len(placed_slots) > 0:
+                    same_day_slots = [s for d, s in placed_slots if d == day_idx]
+                    if slot_idx - 1 in same_day_slots or slot_idx + 1 in same_day_slots:
+                        continue
+                    if len(same_day_slots) >= 5:
+                        continue
+                    
+                # ✅ Placer le cours pour TOUTES les matières du groupe
+                placed_slots.append((day_idx, slot_idx))
+
+                for sid in all_subject_ids:
+                    schedule.append((sid, day, slot))
+                    subject_placed.setdefault(sid, []).append((day_idx, slot_idx))
+
+                for cls in all_classes:
+                    class_busy.setdefault((day_idx, slot_idx), []).append(cls)
+
+                teacher_busy.setdefault((day_idx, slot_idx), []).append(teacher)
+
+            if len(placed_slots) < needed_hours:
+                logger.warning(f"⚠️ Groupe {gid} ({group_info['key']}): {len(placed_slots)}/{needed_hours} heures")
+                # Enregistrer les cours manquants
+                for cls in all_classes:
+                    missing_courses.append({
+                        'matiere': name,
+                        'enseignant': teacher,
+                        'classe': cls,
+                        'heures_placees': len(placed_slots),
+                        'heures_requises': needed_hours,
+                        'manquantes': needed_hours - len(placed_slots)
+                    })
+
+            group_slots[gid] = placed_slots
+            processed_groups.add(gid)
+            logger.info(f"✅ Groupe {gid} placé: {len(placed_slots)}/{needed_hours} heures pour {all_classes}")
+
+        # Phase 2️⃣ : Placer les cours non fusionnés
+        normal_subjects = [s for s in subjects if s[5] == 0]
+        missing_normal = self._place_subjects_partial(normal_subjects, schedule, slots_shuffled,
+                                                       teacher_busy, class_busy, subject_placed)
+
+        missing_courses.extend(missing_normal)
+
+        logger.info(f"✅ Emploi du temps: {len(schedule)} créneaux placés")
+        if missing_courses:
+            logger.warning(f"⚠️ {len(missing_courses)} cours incomplets")
+
+        return schedule, missing_courses
+
+
+    def _place_subjects_partial(self, subjects, schedule, slots_shuffled,
+                                teacher_busy, class_busy, subject_placed):
+        """Place les matières non fusionnées et retourne la liste des cours incomplets"""
+        missing_courses = []
+
+        for subject in subjects:
+            subject_id, name, teacher, class_name, hours, is_merged = subject
+            placed_count = 0
 
             for day_idx, day, slot_idx, slot in slots_shuffled:
                 if placed_count >= hours:
                     break
 
-                # Vérifier la disponibilité enseignant
+                # Vérifier disponibilité enseignant
                 if (day_idx, slot_idx) in teacher_busy and teacher in teacher_busy[(day_idx, slot_idx)]:
                     continue
 
-                # Vérifier la disponibilité classe
+                # Vérifier disponibilité classe
                 if (day_idx, slot_idx) in class_busy and class_name in class_busy[(day_idx, slot_idx)]:
                     continue
 
-                # Vérifier qu’il n’y a pas de cours consécutif le même jour
+                # Vérifier pas de cours consécutif
                 if subject_id in subject_placed:
                     same_day_slots = [s for d, s in subject_placed[subject_id] if d == day_idx]
                     if slot_idx - 1 in same_day_slots or slot_idx + 1 in same_day_slots:
@@ -361,17 +365,105 @@ class ScheduleGenerator:
                 class_busy.setdefault((day_idx, slot_idx), []).append(class_name)
                 subject_placed.setdefault(subject_id, []).append((day_idx, slot_idx))
 
-                # Si fusionné → enregistrer pour le groupe
-                if subject_id in merged_groups:
-                    gid = merged_groups[subject_id]
-                    group_placed.setdefault(gid, []).append((day_idx, slot_idx))
-
                 placed_count += 1
 
             if placed_count < hours:
-                return False  # Échec de placement pour cette matière
-        return True
-    
+                logger.warning(f"⚠️ Matière {subject_id} ({name}, {class_name}): {placed_count}/{hours} heures")
+                missing_courses.append({
+                'matiere': name,
+                'enseignant': teacher,
+                'classe': class_name,
+                'heures_placees': placed_count,
+                'heures_requises': hours,
+                'manquantes': hours - placed_count
+            })
+            else:
+                logger.info(f"✅ Matière {subject_id} ({name}, {class_name}): {placed_count} heures")
+
+        return missing_courses
+
+
+    def generate(self) -> Tuple[bool, str]:
+        try:
+            logger.info("Début de la génération (priorité aux cours fusionnés)")
+            subjects = self.db.get_subjects()
+            if not subjects:
+                return False, "Aucune matière définie"
+
+            total_hours = sum(s[4] for s in subjects)
+            total_slots = sum(len(self.TIMESLOTS[d]) for d in self.DAYS)
+            logger.info(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
+
+            if total_hours > total_slots * 0.8:
+                logger.warning("⚠️ Emploi du temps très chargé (risque de conflit)")
+
+            # Créer tous les créneaux
+            all_slots = [
+                (day_idx, day, slot_idx, slot)
+                for day_idx, day in enumerate(self.DAYS)
+                for slot_idx, slot in enumerate(self.TIMESLOTS[day])
+            ]
+
+            # Construire groupes fusionnés
+            merged_groups = self._build_merged_groups(subjects)
+
+            # Trier : fusionnés d'abord
+            subjects_sorted = sorted(
+                subjects, key=lambda s: (not s[5], -s[4])
+            )
+
+            best_schedule = None
+            best_missing = None
+            min_missing_count = float('inf')
+
+            for attempt in range(self.max_attempts):
+                schedule, missing_courses = self._try_generate_schedule(subjects_sorted, all_slots, merged_groups)
+
+                missing_count = len(missing_courses)
+
+                # Si emploi du temps complet trouvé
+                if missing_count == 0:
+                    self.db.clear_schedules()
+                    for (subject_id, day, slot) in schedule:
+                        self.db.save_schedule(subject_id, day, slot)
+                    logger.info(f"✅ Emploi du temps COMPLET généré (tentative {attempt + 1})")
+                    return True, f"Emploi du temps généré avec succès (tentative {attempt + 1})"
+
+                # Garder le meilleur résultat
+                if missing_count < min_missing_count:
+                    min_missing_count = missing_count
+                    best_schedule = schedule
+                    best_missing = missing_courses
+                    logger.info(f"📊 Meilleur résultat: {missing_count} cours incomplets (tentative {attempt + 1})")
+
+                if attempt % 100 == 0 and attempt > 0:
+                    logger.info(f"Tentative {attempt}/{self.max_attempts}... Meilleur: {min_missing_count} manquants")
+
+            # Aucune solution complète trouvée, utiliser la meilleure
+            if best_schedule:
+                self.db.clear_schedules()
+                for (subject_id, day, slot) in best_schedule:
+                    self.db.save_schedule(subject_id, day, slot)
+
+                # Créer le message détaillé des cours manquants
+                message = f"⚠️ Emploi du temps PARTIEL généré\n\n"
+                message += f"✅ {len(best_schedule)} cours placés\n"
+                message += f"❌ {len(best_missing)} cours incomplets:\n\n"
+
+                for mc in best_missing:
+                    message += f"• {mc['matiere']} - {mc['classe']} (Prof: {mc['enseignant']})\n"
+                    message += f"  → {mc['heures_placees']}/{mc['heures_requises']}h "
+                    message += f"({mc['manquantes']}h manquantes)\n"
+
+                logger.warning(message)
+                return True, message
+
+            return False, "Aucune solution trouvée"
+
+        except Exception as e:
+            logger.exception(f"Erreur: {e}")
+            return False, f"Erreur: {e}"
+
 class PDFExporter:
     """Exportation PDF des emplois du temps"""
     
@@ -406,7 +498,7 @@ class PDFExporter:
         success, msg = self.export_master_schedule("emploi_temps_general.xlsx")
         messages.append(msg)
 
-        logger.info('Exportation', '\n'.join(messages))
+        logger.info(f'Exportation: {messages}')
 
     
     def export_class_schedules(self, filename="emplois_temps_classes.pdf"):
@@ -486,7 +578,7 @@ class PDFExporter:
         try:
             classes = self.db.get_classes()
             teachers = self.db.get_teachers()
-            
+
             # Récupérer tous les horaires
             cursor = self.db.conn.cursor()
             all_schedules = cursor.execute('''
@@ -496,64 +588,64 @@ class PDFExporter:
                 JOIN teachers t ON sub.teacher_id = t.id
                 JOIN classes c ON sub.class_id = c.id
             ''').fetchall()
-            
+
             # Organiser par jour, créneau et classe
             grid = {}  # {(day, slot, class_name): "Matière(ID)"}
             for day_name, slot, subject, class_id, teacher_id, class_name in all_schedules:
                 grid[(day_name, slot, class_name)] = f"{subject}({teacher_id})"
-            
+
             # Créer les données pour le DataFrame
             class_names = [c[1] for c in classes]
             data = []
-            
+
             # Pour chaque jour
             for day in self.DAYS:
                 slots = self.TIMESLOTS[day]
-                
+
                 # Pour chaque créneau du jour
                 for slot in slots:
                     row = {
                         'Jour': day,
                         'Horaire': slot
                     }
-                    
+
                     # Pour chaque classe
                     for class_name in class_names:
                         row[class_name] = grid.get((day, slot, class_name), '')
-                    
+
                     data.append(row)
-                
+
                 # Ajouter une ligne vide entre les jours
                 empty_row = {'Jour': '', 'Horaire': ''}
                 for class_name in class_names:
                     empty_row[class_name] = ''
                 data.append(empty_row)
-            
+
             # Créer le DataFrame principal
             df = pd.DataFrame(data)
-            
+
             # Créer le DataFrame pour la liste des enseignants
             teacher_data = []
             teacher_data.append({'ID': 'ID', 'Enseignant': 'NOM'})  # En-tête
             for teacher_id, teacher_name in teachers:
                 teacher_data.append({'ID': teacher_id, 'Enseignant': teacher_name})
-            
+
             df_teachers = pd.DataFrame(teacher_data)
-            
+
             # Écrire dans Excel
             with pd.ExcelWriter(filename, engine='openpyxl') as writer:
                 df.to_excel(writer, sheet_name='Emploi du temps', index=False, startcol=0)
-                
+
                 # Calculer la position pour la liste des enseignants (après toutes les colonnes de classes)
                 start_col = len(class_names) + 3  # +3 pour Jour, Horaire et une colonne vide
-                
+
                 df_teachers.to_excel(writer, sheet_name='Emploi du temps', index=False, 
                                    startrow=0, startcol=start_col, header=False)
-                
+
                 # Formater le fichier Excel
                 workbook = writer.book
                 worksheet = writer.sheets['Emploi du temps']
-                
+
                 # Ajuster la largeur des colonnes
                 for col in worksheet.columns:
                     max_length = 0
@@ -566,21 +658,21 @@ class PDFExporter:
                             pass
                     adjusted_width = min(max_length + 2, 30)
                     worksheet.column_dimensions[column].width = adjusted_width
-                
+
                 # Mettre en gras les en-têtes
                 from openpyxl.styles import Font, PatternFill, Alignment
-                
+
                 for cell in worksheet[1]:
                     cell.font = Font(bold=True)
                     cell.fill = PatternFill(start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
                     cell.alignment = Alignment(horizontal='center', vertical='center')
-                
+
                 # Mettre en gras la colonne "Jour"
                 for row in worksheet.iter_rows(min_row=2, max_row=worksheet.max_row, min_col=1, max_col=1):
                     for cell in row:
                         if cell.value and cell.value in self.DAYS:
                             cell.font = Font(bold=True)
-                
+
                 # Formater la section des enseignants
                 teacher_col_letter = worksheet.cell(row=1, column=start_col+1).column_letter
                 for row in range(1, len(teacher_data) + 1):
@@ -591,7 +683,7 @@ class PDFExporter:
                             start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
                         worksheet.cell(row=row, column=start_col+2).fill = PatternFill(
                             start_color="CCCCCC", end_color="CCCCCC", fill_type="solid")
-            
+
             return True, f"Excel général exporté: {filename}"
         except Exception as e:
             return False, f"Erreur export général: {e}"
