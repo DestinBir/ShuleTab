@@ -123,7 +123,7 @@ class Database:
     
     def get_schedule_by_class(self, class_id):
         cursor = self.conn.cursor()
-        return cursor.execute('''SELECT sch.day, sch.timeslot, sub.name, t.name 
+        return cursor.execute('''SELECT sch.day, sch.timeslot, sub.name, t.id 
                                 FROM schedules sch
                                 JOIN subjects sub ON sch.subject_id = sub.id
                                 JOIN teachers t ON sub.teacher_id = t.id
@@ -177,9 +177,6 @@ class Database:
             return False, f"Erreur de conversion: {str(e)}"
 
 
-import random
-from typing import Any, Dict, List, Tuple
-
 class ScheduleGenerator:
     """
     Générateur d'emploi du temps avec algorithme glouton simple
@@ -202,10 +199,10 @@ class ScheduleGenerator:
             # Diagnostic
             total_hours = sum(s[4] for s in subjects)
             total_slots = sum(len(self.TIMESLOTS[d]) for d in self.DAYS)
-            logger.info(f"📊 Total heures: {total_hours}, Total créneaux: {total_slots}")
+            logger.info(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
             
             if total_hours > total_slots * 0.8:  # Si > 80% des créneaux
-                logger.warning("⚠️ Emploi du temps très chargé, peut être difficile")
+                logger.warning("Emploi du temps très chargé, peut être difficile")
 
             # Construire liste des créneaux disponibles
             all_slots = []
@@ -229,7 +226,7 @@ class ScheduleGenerator:
                     for (subject_id, day, slot) in schedule:
                         self.db.save_schedule(subject_id, day, slot)
                     
-                    logger.info(f"✅ Solution trouvée (tentative {attempt + 1}/{self.max_attempts})")
+                    logger.info(f"Solution trouvée (tentative {attempt + 1}/{self.max_attempts})")
                     return True, f"Emploi du temps généré (tentative {attempt + 1})"
                 
                 if attempt % 100 == 0 and attempt > 0:
