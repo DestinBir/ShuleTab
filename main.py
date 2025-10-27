@@ -188,7 +188,7 @@ class ScheduleGenerator:
     def __init__(
         self,
         db: Any,
-        time_limit_seconds: int = 120,
+        time_limit_seconds: int = 3000,
         gap_weight: int = 100,
         balance_weight: int = 1,
         num_workers: int = 8,
@@ -202,10 +202,7 @@ class ScheduleGenerator:
         self.num_workers = num_workers
 
     def generate(self) -> Tuple[bool, str]:
-        # Ajoutez avant la ligne "model = cp_model.CpModel()"
-        total_hours = sum(s[4] for s in subjects)
-        total_slots = sum(len(TIMESLOTS[d]) for d in DAYS)
-        print(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
+        
         try:
             logger.info("Début génération emploi du temps")
             subjects = self.db.get_subjects()
@@ -214,6 +211,10 @@ class ScheduleGenerator:
                 logger.warning("Aucune matière définie dans la base.")
                 return False, "Aucune matière définie"
 
+            # Ajoutez avant la ligne "model = cp_model.CpModel()"
+            total_hours = sum(s[4] for s in subjects)
+            total_slots = sum(len(TIMESLOTS[d]) for d in DAYS)
+            print(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
             model = cp_model.CpModel()
             day_count = len(self.DAYS)
             slot_counts = [len(self.TIMESLOTS[d]) for d in self.DAYS]
