@@ -179,7 +179,10 @@ class Database:
 class ScheduleGenerator:
     """
     Générateur d'emploi du temps optimisé avec OR-Tools CP-SAT.
-    Version progressive qui assouplit les contraintes si INFEASIBLE
+    - db doit fournir : get_subjects() -> List[Tuple]
+      Chaque subject tuple : (subject_id, name, teacher, class_name, hours, is_merged)
+    - db doit aussi fournir : save_schedule(subject_id, day, slot) et clear_schedules().
+    Retour : (bool, message)
     """
 
     def __init__(
@@ -199,53 +202,42 @@ class ScheduleGenerator:
         self.num_workers = num_workers
 
     def generate(self) -> Tuple[bool, str]:
-        """Génération progressive : essaie avec contraintes strictes, puis assouplit"""
         
-        # Étape 1 : Contraintes strictes (pas de consécutifs)
-        logger.info("Tentative 1: Contraintes strictes")
-        success, message = self._generate_with_constraints(allow_consecutive=False, max_per_day=None)
-        if success:
-            return success, message + " (contraintes strictes)"
-        
-        # Étape 2 : Autoriser max 2 consécutifs
-        logger.info("Tentative 2: Max 2 heures consécutives")
-        success, message = self._generate_with_constraints(allow_consecutive=True, max_consecutive=2, max_per_day=None)
-        if success:
-            return success, message + " (max 2h consécutives)"
-        
-        # Étape 3 : Autoriser 3 consécutifs et limiter à 4h/jour
-        logger.info("Tentative 3: Max 3 heures consécutives, 4h/jour")
-        success, message = self._generate_with_constraints(allow_consecutive=True, max_consecutive=3, max_per_day=4)
-        if success:
-            return success, message + " (max 3h consécutives, 4h/jour)"
-        
-        # Étape 4 : Sans contraintes de consécutifs
-        logger.info("Tentative 4: Sans contrainte consécutifs")
-        success, message = self._generate_with_constraints(allow_consecutive=True, max_consecutive=None, max_per_day=5)
-        if success:
-            return success, message + " (assouplies)"
-        
-        return False, "Impossible de générer même avec contraintes assouplies"
-
-    def _generate_with_constraints(self, allow_consecutive=False, max_consecutive=None, max_per_day=None) -> Tuple[bool, str]:
         try:
+            logger.info("Début génération emploi du temps")
             subjects = self.db.get_subjects()
+            logger.info("Nombre de matières récupérées: %d", len(subjects))
             if not subjects:
+                logger.warning("Aucune matière définie dans la base.")
                 return False, "Aucune matière définie"
 
-            # Diagnostic
+            # Ajoutez avant la ligne "model = cp_model.CpModel()"
             total_hours = sum(s[4] for s in subjects)
-            total_slots = sum(len(self.TIMESLOTS[d]) for d in self.DAYS)
-            logger.info(f"📊 Total heures demandées: {total_hours}, Total créneaux: {total_slots}")
-            
-            if total_hours > total_slots:
-                return False, f"Impossible: {total_hours}h demandées > {total_slots} créneaux disponibles"
-
+            total_slots = sum(len(TIMESLOTS[d]) for d in DAYS)
+            print(f"Total heures: {total_hours}, Total créneaux: {total_slots}")
             model = cp_model.CpModel()
+            day_count = len(self.DAYS)
             slot_counts = [len(self.TIMESLOTS[d]) for d in self.DAYS]
+            max_slots_per_day = max(slot_counts) if slot_counts else 0
+            logger.debug("Jours: %s", self.DAYS)
+            logger.debug("Créneaux par jour: %s", slot_counts)
+
+            # Map id -> subject tuple
             subject_map = {s[0]: s for s in subjects}
 
-            # Construire groupes fusionnés
+            # Validation rapide : les heures demandées doivent pouvoir tenir
+            total_available_slots = sum(slot_counts)
+            for subj in subjects:
+                subject_id, name, teacher, class_name, hours, is_merged = subj
+                if hours > total_available_slots:
+                    msg = (
+                        f"La matière {name} ({subject_id}) demande {hours} heures > "
+                        f"{total_available_slots} créneaux disponibles."
+                    )
+                    logger.error(msg)
+                    return False, msg
+
+            # Construire groupes de cours fusionnés (is_merged True)
             merged_groups: Dict[int, List[int]] = {}
             merged_key_to_gid: Dict[Tuple[str, str], int] = {}
             next_gid = 0
@@ -258,29 +250,34 @@ class ScheduleGenerator:
                         merged_groups[next_gid] = []
                         next_gid += 1
                     merged_groups[merged_key_to_gid[key]].append(subject_id)
+            logger.info("Groupes fusionnés identifiés: %d", len(merged_groups))
 
-            # Variables schedule
+            # Variables: schedule[(subject_id, d_idx, t_idx)] -> BoolVar
             schedule: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
             for subj in subjects:
                 sid = subj[0]
                 for d_idx, day in enumerate(self.DAYS):
                     for t_idx in range(len(self.TIMESLOTS[day])):
-                        schedule[(sid, d_idx, t_idx)] = model.NewBoolVar(f"s_s{sid}_d{d_idx}_t{t_idx}")
+                        schedule[(sid, d_idx, t_idx)] = model.NewBoolVar(
+                            f"s_s{sid}_d{d_idx}_t{t_idx}"
+                        )
 
-            # Variables groupe fusionné
+            # Variables de groupe pour les cours fusionnés (one var per group/day/slot)
             group_var: Dict[Tuple[int, int, int], cp_model.IntVar] = {}
             for gid, sids in merged_groups.items():
                 for d_idx, day in enumerate(self.DAYS):
                     for t_idx in range(len(self.TIMESLOTS[day])):
-                        group_var[(gid, d_idx, t_idx)] = model.NewBoolVar(f"g_g{gid}_d{d_idx}_t{t_idx}")
+                        group_var[(gid, d_idx, t_idx)] = model.NewBoolVar(
+                            f"g_g{gid}_d{d_idx}_t{t_idx}"
+                        )
 
-            # Map subject -> gid
+            # Map subject -> gid (pour sujets fusionnés)
             sid_to_gid: Dict[int, int] = {}
             for gid, sids in merged_groups.items():
                 for sid in sids:
                     sid_to_gid[sid] = gid
 
-            # Contrainte 1 : heures exactes par semaine
+            # Contrainte 1 : nombre d'heures exact par semaine pour chaque matière
             for subject in subjects:
                 sid, name, teacher, class_name, hours, is_merged = subject
                 vars_week = []
@@ -293,14 +290,17 @@ class ScheduleGenerator:
                             vars_week.append(schedule[(sid, d_idx, t_idx)])
                 model.Add(sum(vars_week) == hours)
 
-            # Lier schedule fusionné
+            # Lier schedule[subj] == group_var pour les sujets fusionnés
             for gid, sids in merged_groups.items():
                 for sid in sids:
                     for d_idx, day in enumerate(self.DAYS):
                         for t_idx in range(len(self.TIMESLOTS[day])):
-                            model.Add(schedule[(sid, d_idx, t_idx)] == group_var[(gid, d_idx, t_idx)])
+                            model.Add(
+                                schedule[(sid, d_idx, t_idx)]
+                                == group_var[(gid, d_idx, t_idx)]
+                            )
 
-            # Contrainte 2 : enseignant unique par créneau
+            # Contrainte 2 : un enseignant ne peut enseigner deux cours simultanément
             teachers_subjects: Dict[str, List[int]] = {}
             for subject in subjects:
                 teacher = subject[2]
@@ -309,64 +309,64 @@ class ScheduleGenerator:
             for teacher, subj_ids in teachers_subjects.items():
                 for d_idx, day in enumerate(self.DAYS):
                     for t_idx in range(len(self.TIMESLOTS[day])):
-                        model.Add(sum(schedule[(sid, d_idx, t_idx)] for sid in subj_ids) <= 1)
+                        model.Add(
+                            sum(schedule[(sid, d_idx, t_idx)] for sid in subj_ids) <= 1
+                        )
 
-            # Préparer sujets par classe
+            # Préparer liste de sujets par classe
             classes_subjects: Dict[str, List[int]] = {}
             for subject in subjects:
                 sid, name, teacher, class_name, hours, is_merged = subject
                 classes_subjects.setdefault(class_name, []).append(sid)
 
-            # Classes par groupe fusionné
+            # Pour chaque groupe fusionné, déterminer les classes impliquées
             group_classes: Dict[int, List[str]] = {}
             for gid, sids in merged_groups.items():
                 cls = {subject_map[sid][3] for sid in sids}
                 group_classes[gid] = list(cls)
 
-            # Contrainte 3 : classe unique par créneau
+            # Contrainte 3 : une classe ne peut avoir deux cours simultanément
             occupancy: Dict[Tuple[str, int, int], cp_model.IntVar] = {}
             for class_name, subj_ids in classes_subjects.items():
                 for d_idx, day in enumerate(self.DAYS):
                     for t_idx in range(len(self.TIMESLOTS[day])):
                         occ = model.NewIntVar(0, 1, f"occ_{class_name}_d{d_idx}_t{t_idx}")
+                        # non_merged subjects for this class
                         non_merged = [sid for sid in subj_ids if sid not in sid_to_gid]
-                        non_merged_sum = sum(schedule[(sid, d_idx, t_idx)] for sid in non_merged) if non_merged else 0
-                        
-                        groups_for_class = [gid for gid, classes in group_classes.items() if class_name in classes]
-                        group_sum = sum(group_var[(gid, d_idx, t_idx)] for gid in groups_for_class) if groups_for_class else 0
-                        
+                        non_merged_sum = (
+                            sum(schedule[(sid, d_idx, t_idx)] for sid in non_merged)
+                            if non_merged
+                            else 0
+                        )
+                        # groups that include this class
+                        groups_for_class = [
+                            gid for gid, classes in group_classes.items() if class_name in classes
+                        ]
+                        group_sum = (
+                            sum(group_var[(gid, d_idx, t_idx)] for gid in groups_for_class)
+                            if groups_for_class
+                            else 0
+                        )
+                        # occ == non_merged_sum + group_sum
                         model.Add(occ == non_merged_sum + group_sum)
                         model.Add(occ <= 1)
                         occupancy[(class_name, d_idx, t_idx)] = occ
 
-            # Contrainte optionnelle : max heures/jour
-            if max_per_day:
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        daily_sum = sum(schedule[(sid, d_idx, t_idx)] for t_idx in range(len(self.TIMESLOTS[day])))
-                        model.Add(daily_sum <= max_per_day)
+            logger.info("Occupancy variables créées pour %d classes", len(classes_subjects))
 
-            # Contrainte optionnelle : limiter consécutifs
-            if not allow_consecutive:
-                # Pas de consécutifs du tout
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        slots_count = len(self.TIMESLOTS[day])
-                        for t_idx in range(slots_count - 1):
-                            model.Add(schedule[(sid, d_idx, t_idx)] + schedule[(sid, d_idx, t_idx + 1)] <= 1)
-            elif max_consecutive:
-                # Limiter nombre de consécutifs
-                for subject in subjects:
-                    sid = subject[0]
-                    for d_idx, day in enumerate(self.DAYS):
-                        slots_count = len(self.TIMESLOTS[day])
-                        for t_idx in range(slots_count - max_consecutive):
-                            consecutive_sum = sum(schedule[(sid, d_idx, t_idx + i)] for i in range(max_consecutive + 1))
-                            model.Add(consecutive_sum <= max_consecutive)
+            # Contrainte : pas d'heures consécutives pour un même cours
+            for subject in subjects:
+                sid = subject[0]
+                for d_idx, day in enumerate(self.DAYS):
+                    slots_count = len(self.TIMESLOTS[day])
+                    for t_idx in range(slots_count - 1):
+                        model.Add(
+                            schedule[(sid, d_idx, t_idx)]
+                            + schedule[(sid, d_idx, t_idx + 1)]
+                            <= 1
+                        )
 
-            # Objectif : minimiser gaps
+            # Objectif — pénalités pour "trous" (gap) et pour déséquilibre journalier
             gap_penalties: List[cp_model.IntVar] = []
             for class_name, subj_ids in classes_subjects.items():
                 for d_idx, day in enumerate(self.DAYS):
@@ -375,21 +375,29 @@ class ScheduleGenerator:
                         occ_curr = occupancy[(class_name, d_idx, t_idx)]
                         occ_next = occupancy[(class_name, d_idx, t_idx + 1)]
 
+                        # Bool var indiquant "créneau courant vide" et "créneau suivant plein"
                         curr_empty = model.NewBoolVar(f"empty_{class_name}_d{d_idx}_t{t_idx}")
                         next_full = model.NewBoolVar(f"full_{class_name}_d{d_idx}_t{t_idx+1}")
 
+                        # Correction: occ_curr == 0 <=> curr_empty
                         model.Add(occ_curr == 0).OnlyEnforceIf(curr_empty)
                         model.Add(occ_curr == 1).OnlyEnforceIf(curr_empty.Not())
+
+                        # Correction: occ_next == 1 <=> next_full
                         model.Add(occ_next == 1).OnlyEnforceIf(next_full)
                         model.Add(occ_next == 0).OnlyEnforceIf(next_full.Not())
 
+                        # penalty = curr_empty AND next_full (linéairement réifié)
                         penalty = model.NewBoolVar(f"gap_pen_{class_name}_d{d_idx}_t{t_idx}")
                         model.Add(penalty <= curr_empty)
                         model.Add(penalty <= next_full)
                         model.Add(penalty >= curr_empty + next_full - 1)
+
                         gap_penalties.append(penalty)
 
-            # Équilibrage journalier
+            logger.info("Nombre de pénalités de gaps créées: %d", len(gap_penalties))
+
+            # Équilibrer la charge hebdomadaire (abs diffs between consecutive days)
             balance_penalties: List[cp_model.IntVar] = []
             for class_name, subj_ids in classes_subjects.items():
                 daily_totals: List[cp_model.IntVar] = []
@@ -399,6 +407,7 @@ class ScheduleGenerator:
                     daily_totals.append(total)
 
                 for i in range(len(daily_totals) - 1):
+                    # diffusion des bornes selon la journée la plus longue
                     upper = max(len(self.TIMESLOTS[self.DAYS[i]]), len(self.TIMESLOTS[self.DAYS[i+1]]))
                     diff = model.NewIntVar(-upper, upper, f"diff_{class_name}_{i}")
                     model.Add(diff == daily_totals[i] - daily_totals[i + 1])
@@ -406,46 +415,54 @@ class ScheduleGenerator:
                     model.AddAbsEquality(abs_diff, diff)
                     balance_penalties.append(abs_diff)
 
-            # Objectif
+            logger.info("Nombre de pénalités d'équilibrage créées: %d", len(balance_penalties))
+
+            # Objectif : minimiser trous (gap_weight) + équilibrer (balance_weight)
             objective_terms = []
             if gap_penalties:
                 objective_terms.append(self.gap_weight * sum(gap_penalties))
             if balance_penalties:
                 objective_terms.append(self.balance_weight * sum(balance_penalties))
-            
             if objective_terms:
                 model.Minimize(sum(objective_terms))
+            else:
+                model.Minimize(0)
 
             # Solve
             solver = cp_model.CpSolver()
             solver.parameters.max_time_in_seconds = self.time_limit_seconds
             solver.parameters.num_search_workers = self.num_workers
 
-            logger.info(f"Solveur lancé (contraintes: consecutive={allow_consecutive}, max_consecutive={max_consecutive}, max_per_day={max_per_day})")
+            logger.info("Lancement du solveur (time_limit=%ds, workers=%d)", self.time_limit_seconds, self.num_workers)
             status = solver.Solve(model)
-            logger.info(f"Status: {solver.StatusName(status)}")
+            logger.info("Solveur terminé avec status=%s", solver.StatusName(status))
 
             if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                logger.info("Solution trouvée. Sauvegarde en base...")
                 self.db.clear_schedules()
                 saved_count = 0
                 for subject in subjects:
                     sid = subject[0]
                     for d_idx, day in enumerate(self.DAYS):
-                        for t_idx in range(len(self.TIMESLOTS[day])):
-                            if solver.Value(schedule[(sid, d_idx, t_idx)]) == 1:
-                                self.db.save_schedule(sid, day, self.TIMESLOTS[day][t_idx])
-                                saved_count += 1
-                
-                logger.info(f"✅ {saved_count} créneaux sauvegardés")
-                msg = "Emploi du temps optimal" if status == cp_model.OPTIMAL else "Emploi du temps satisfaisant"
+                        for t_idx, slot in enumerate(self.TIMESLOTS[day]):
+                            val = solver.Value(schedule[(sid, d_idx, t_idx)])
+                            if val == 1:
+                                try:
+                                    self.db.save_schedule(sid, day, self.TIMESLOTS[day][t_idx])
+                                    saved_count += 1
+                                except Exception as e:
+                                    logger.exception("Erreur lors de la sauvegarde du créneau: sid=%s day=%s slot=%s", sid, day, slot)
+                logger.info("Sauvegardés: %d créneaux", saved_count)
+                msg = "Emploi du temps optimal généré" if status == cp_model.OPTIMAL else "Emploi du temps satisfaisant généré"
                 return True, msg
             else:
-                return False, f"Status: {solver.StatusName(status)}"
+                logger.warning("Aucune solution trouvée (status=%s)", solver.StatusName(status))
+                return False, f"Aucune solution trouvée (status={solver.StatusName(status)})"
 
         except Exception as e:
-            logger.exception(f"Exception: {e}")
-            return False, f"Erreur: {e}"
-        
+            logger.exception("Exception lors de la génération d'emploi du temps: %s", str(e))
+            return False, f"Erreur interne: {e}"
+
 
 class ShuleTabApp(QMainWindow):
     def __init__(self):
