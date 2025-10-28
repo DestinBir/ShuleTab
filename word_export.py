@@ -1,9 +1,3 @@
-#!/usr/bin/env python3
-"""
-Script d'exportation Word des emplois du temps
-Usage: python export_word.py
-"""
-
 from docx import Document
 from docx.shared import Inches, Pt, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
