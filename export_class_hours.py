@@ -144,8 +144,8 @@ def build_output(input_path: Path, output_path: Path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Exporter la liste des cours par classe depuis attr_dissocie.xlsx')
-    parser.add_argument('-i', '--input', default='attr_dissocie.xlsx', help='Fichier Excel source (défaut: attr_dissocie.xlsx)')
+    parser = argparse.ArgumentParser(description='Exporter la liste des cours par classe depuis attr.xlsx')
+    parser.add_argument('-i', '--input', default='attr.xlsx', help='Fichier Excel source (défaut: attr.xlsx)')
     parser.add_argument('-o', '--output', default='classes_hours.xlsx', help='Fichier Excel de sortie')
 
     args = parser.parse_args()
