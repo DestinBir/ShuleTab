@@ -257,13 +257,12 @@ class ScheduleGenerator:
         class_busy = {}
         subject_placed = {}
         group_slots = {}
-        missing_courses = []  # Liste des cours incomplets
+        missing_courses = []
 
         slots_shuffled = all_slots.copy()
         random.shuffle(slots_shuffled)
 
-        # Récupérer les informations complètes des groupes fusionnés
-        _, merged_groups_info = merged_groups_map
+        sid_to_gid, merged_groups_info = merged_groups_map
 
         # Phase 1️⃣ : Placer les cours fusionnés
         merged_subjects = [s for s in subjects if s[5] == 1]
@@ -272,24 +271,22 @@ class ScheduleGenerator:
         for subject in merged_subjects:
             subject_id, name, teacher, class_name, hours, is_merged = subject
 
-            if subject_id not in merged_groups_map[0]:
+            if subject_id not in sid_to_gid:
                 continue
 
-            gid = merged_groups_map[0][subject_id]
+            gid = sid_to_gid[subject_id]
 
-            # Si ce groupe a déjà été traité, utiliser les mêmes créneaux
-            if gid in processed_groups:
-                if gid in group_slots:
-                    for day_idx, slot_idx in group_slots[gid]:
-                        day = self.DAYS[day_idx]
-                        slot = self.TIMESLOTS[day][slot_idx]
-                        schedule.append((subject_id, day, slot))
-
-                        class_busy.setdefault((day_idx, slot_idx), []).append(class_name)
-                        subject_placed.setdefault(subject_id, []).append((day_idx, slot_idx))
+            # ✅ CORRECTION: Si groupe déjà placé, copier EXACTEMENT les mêmes créneaux
+            if gid in processed_groups and gid in group_slots:
+                for (day_idx, slot_idx) in group_slots[gid]:
+                    day = self.DAYS[day_idx]
+                    slot = self.TIMESLOTS[day][slot_idx]
+                    schedule.append((subject_id, day, slot))
+                    subject_placed.setdefault(subject_id, []).append((day_idx, slot_idx))
+                    class_busy.setdefault((day_idx, slot_idx), []).append(class_name)
                 continue
             
-            # Nouveau groupe : trouver des créneaux
+            # Nouveau groupe : trouver des créneaux communs pour TOUTES les classes
             group_info = merged_groups_info[gid]
             all_classes = group_info['classes']
             all_subject_ids = group_info['subject_ids']
@@ -305,7 +302,7 @@ class ScheduleGenerator:
                 if (day_idx, slot_idx) in teacher_busy and teacher in teacher_busy[(day_idx, slot_idx)]:
                     continue
                 
-                # Vérifier TOUTES les classes disponibles
+                # ✅ Vérifier TOUTES les classes disponibles
                 all_available = True
                 for cls in all_classes:
                     if (day_idx, slot_idx) in class_busy and cls in class_busy[(day_idx, slot_idx)]:
@@ -337,7 +334,6 @@ class ScheduleGenerator:
 
             if len(placed_slots) < needed_hours:
                 logger.warning(f"Groupe {gid} ({group_info['key']}): {len(placed_slots)}/{needed_hours} heures")
-                # Enregistrer les cours manquants
                 for cls in all_classes:
                     missing_courses.append({
                         'matiere': name,
@@ -364,8 +360,33 @@ class ScheduleGenerator:
             logger.warning(f"{len(missing_courses)} cours incomplets")
 
         return schedule, missing_courses
+    
+    def verify_merged_consistency(self):
+        """Vérifie que tous les cours fusionnés partagent les mêmes créneaux"""
+        subjects = self.db.get_subjects()
+        sid_to_gid, merged_groups_info = self._build_merged_groups(subjects)
 
+        cursor = self.db.conn.cursor()
+        errors = []
 
+        for gid, info in merged_groups_info.items():
+            slots = {}
+            for sid in info['subject_ids']:
+                rows = cursor.execute(
+                    'SELECT day, timeslot FROM schedules WHERE subject_id = ?', (sid,)
+                ).fetchall()
+                slots[sid] = set(rows)
+
+            # Comparer tous les créneaux
+            ref = list(slots.values())[0]
+            for sid, sid_slots in slots.items():
+                if sid_slots != ref:
+                    errors.append(f"⚠️ Incohérence: {info['key']} - Classes {info['classes']}")
+                    break
+                
+        return errors
+    
+    
     def _place_subjects_partial(self, subjects, schedule, slots_shuffled,
                                 teacher_busy, class_busy, subject_placed):
         """Place les matières non fusionnées et retourne la liste des cours incomplets"""
