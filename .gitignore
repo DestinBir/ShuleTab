@@ -70,3 +70,5 @@ cache/
 .idea/
 .vscode/
 .git
+# Office lock files
+~$*
